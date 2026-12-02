@@ -7,7 +7,7 @@ struct DiskSiftApp: App {
     @AppStorage("showsMenuBarExtra") private var showsMenuBarExtra = true
 
     var body: some Scene {
-        WindowGroup("Hemdiff", id: "main") {
+        Window("Hemdiff", id: "main") {
             RootView()
                 .environmentObject(model)
                 .background(MenuBarInstaller(controller: menuBar, model: model))

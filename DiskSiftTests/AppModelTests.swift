@@ -5,6 +5,55 @@ import XCTest
 
 @MainActor
 final class AppModelTests: XCTestCase {
+    func testScanReviewCleanupAndReloadPreserveProjectSources() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let project = fixture.url.appendingPathComponent("project")
+        let target = project.appendingPathComponent("target")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        let manifest = project.appendingPathComponent("Cargo.toml")
+        let source = project.appendingPathComponent("main.rs")
+        let sourceBytes = Data("fn main() {}\n".utf8)
+        try Data("[workspace]\n".utf8).write(to: manifest)
+        try sourceBytes.write(to: source)
+        try Data(repeating: 42, count: 8192).write(to: target.appendingPathComponent("build-output"))
+
+        let model = fixture.model()
+        model.addScanRoot(project)
+        model.startScan()
+        try await waitForScan(model)
+        defer {
+            if let path = model.snapshot.content.indexPath {
+                try? FileManager.default.removeItem(atPath: path)
+            }
+        }
+        let artifact = try XCTUnwrap(model.snapshot.artifacts.first { $0.path == target.path })
+        XCTAssertGreaterThan(artifact.allocatedBytes, 0)
+        model.requestCleanup([artifact])
+        let plan = try await model.prepareCleanup([artifact], allowingActiveOutput: true)
+        XCTAssertEqual(plan.skippedArtifactCount, 0)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: target.path), "Review must not delete")
+
+        await model.reclaimReviewed(plan)
+
+        XCTAssertNil(model.errorMessage)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+        XCTAssertEqual(try Data(contentsOf: source), sourceBytes)
+        XCTAssertTrue(FileManager.default.fileExists(atPath: manifest.path))
+        XCTAssertNil(model.pendingQuickCleanup)
+        XCTAssertFalse(model.isReviewingDeletion)
+        XCTAssertFalse(model.isBusy)
+        XCTAssertFalse(model.snapshot.artifacts.contains { $0.id == artifact.id })
+        let restored = fixture.model()
+        XCTAssertFalse(restored.snapshot.artifacts.contains { $0.id == artifact.id })
+        XCTAssertEqual(restored.snapshot.artifacts, model.snapshot.artifacts)
+        XCTAssertEqual(restored.snapshot.content.indexPath, model.snapshot.content.indexPath)
+        let restoredPaths = Set(restored.snapshot.content.summaries.flatMap(\.largestItems).map(\.path))
+        XCTAssertTrue(restoredPaths.contains(source.path))
+        XCTAssertTrue(restoredPaths.contains(manifest.path))
+        XCTAssertFalse(restoredPaths.contains { $0 == target.path || $0.hasPrefix(target.path + "/") })
+    }
+
     func testCancellationRetainsScanSlotUntilWorkerExitsAndAllowsRescan() async throws {
         let fixture = try ModelFixture()
         defer { fixture.remove() }
@@ -97,6 +146,75 @@ final class AppModelTests: XCTestCase {
         XCTAssertEqual(model.destination, .overview)
     }
 
+    func testMenuBarReviewStaysInPanelAndCancellingAllowsScan() throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let target = fixture.url.appendingPathComponent("target")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        var snapshot = DiskSnapshot.empty
+        snapshot.artifacts = [Artifact(kind: .rustTarget, path: target.path,
+            projectPath: fixture.url.path, allocatedBytes: 100, createdAt: nil, modifiedAt: nil,
+            fileIdentity: try ArtifactFileIdentity.capture(at: target))]
+        try fixture.store.save(snapshot)
+        let model = fixture.model()
+        model.destination = .files
+        model.requestQuickCleanup(navigateToCleanup: false)
+        XCTAssertEqual(model.destination, .files)
+        XCTAssertEqual(model.pendingQuickCleanup, snapshot.artifacts)
+        XCTAssertTrue(model.isMenuBarCleanupReview)
+        XCTAssertTrue(model.isReviewingDeletion)
+        XCTAssertFalse(model.isPreparingCleanup, "Opening the review must not scan descendants")
+        model.cancelCleanupReview()
+        XCTAssertNil(model.pendingQuickCleanup)
+        XCTAssertFalse(model.isReviewingDeletion)
+        model.startScan()
+        XCTAssertTrue(model.isScanning)
+        model.cancelScan()
+    }
+
+    func testLaunchUsesStaleCacheWithoutScanningOrMeasuringTrash() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let snapshot = DiskSnapshot(schemaVersion: DiskSnapshot.currentSchemaVersion,
+            roots: [fixture.url.path], startedAt: .distantPast,
+            finishedAt: Date().addingTimeInterval(-AppModel.freshnessInterval - 1),
+            filesVisited: 0, directoriesVisited: 0, errorsSkipped: 0, categories: [], artifacts: [])
+        try fixture.store.save(snapshot)
+        fixture.defaults.set(true, forKey: "setupCompleted")
+        let model = fixture.model(locator: ProjectLocator(indexedPaths: { _ in
+            XCTFail("Cached launches must not start discovery")
+            return []
+        }), startsAutomatically: true)
+        try await Task.sleep(for: .milliseconds(100))
+        XCTAssertTrue(model.isSnapshotStale)
+        XCTAssertFalse(model.isShowingSetup)
+        XCTAssertFalse(model.isBusy)
+        XCTAssertEqual(model.snapshot, try fixture.store.load())
+        XCTAssertEqual(model.trashSnapshot.measuredAt, .distantPast)
+    }
+
+    func testClosingMenuPanelCancelsOnlyItsOwnReview() throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let target = fixture.url.appendingPathComponent("target")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        let artifact = Artifact(kind: .rustTarget, path: target.path,
+            projectPath: fixture.url.path, allocatedBytes: 0, createdAt: nil, modifiedAt: nil,
+            fileIdentity: try ArtifactFileIdentity.capture(at: target))
+        let model = fixture.model()
+        let controller = MenuBarController(defaults: fixture.defaults, autosaveName: fixture.suite)
+        defer { controller.removeStatusItem() }
+        controller.install(model: model, openMainWindow: { XCTFail("Cleanup must stay in the panel") })
+        model.requestCleanup([artifact], navigateToCleanup: false)
+        controller.popoverDidClose(Notification(name: NSPopover.didCloseNotification))
+        XCTAssertNil(model.pendingQuickCleanup)
+        XCTAssertFalse(model.isReviewingDeletion)
+        model.requestCleanup([artifact])
+        controller.popoverDidClose(Notification(name: NSPopover.didCloseNotification))
+        XCTAssertEqual(model.pendingQuickCleanup, [artifact])
+        XCTAssertTrue(model.isReviewingDeletion)
+    }
+
     func testMenuBarIconHasStatusItemSizeAndTemplateRendering() {
         let image = MenuBarIcon.image
         XCTAssertEqual(image.size.width, 22)
@@ -141,10 +259,11 @@ private final class ModelFixture {
         store = SnapshotStore(fileURL: url.appendingPathComponent("snapshot.json"))
     }
 
-    func model(locator: ProjectLocator = ProjectLocator(indexedPaths: { _ in [] })) -> AppModel {
+    func model(locator: ProjectLocator = ProjectLocator(indexedPaths: { _ in [] }),
+               startsAutomatically: Bool = false) -> AppModel {
         AppModel(scanner: ArtifactScanner(locator: locator),
                  snapshotStore: store, cleanup: InteractiveCleanup(quietInterval: 0),
-                 homeDirectory: url, defaults: defaults, startsAutomatically: false)
+                 homeDirectory: url, defaults: defaults, startsAutomatically: startsAutomatically)
     }
 
     func remove() {
@@ -234,7 +353,7 @@ extension AppModelTests {
         XCTAssertTrue(model.removedContentPaths.contains(missing))
     }
 
-    func testClassificationStartupRepairsStaleSummaryEvenWithCurrentIndex() async throws {
+    func testFileMaintenanceRepairsStaleSummaryOnceEvenWithCurrentIndex() async throws {
         let fixture = try ModelFixture()
         defer { fixture.remove() }
         let index = try ContentIndex(path: fixture.url.appendingPathComponent("files.sqlite").path, create: true)
@@ -250,5 +369,8 @@ extension AppModelTests {
         XCTAssertEqual(model.snapshot.content.summaries.first?.kind, .binaries)
         XCTAssertEqual(model.snapshot.content.errorsSkipped, 4)
         XCTAssertEqual(try fixture.store.load()?.content.count, 1)
+        let revision = model.contentRevision
+        await model.upgradeClassification()
+        XCTAssertEqual(model.contentRevision, revision, "Reopening Files must reuse the maintained index")
     }
 }

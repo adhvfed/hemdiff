@@ -1339,11 +1339,20 @@ void hmd_free_bulk_dir(hmd_bulk_dir *dir) {
 
 // --- Fast safe preflight verification (hmd_verify_removable_tree) ---
 
+static inline unsigned char ascii_lower(unsigned char c) {
+    return (c >= 'A' && c <= 'Z') ? (unsigned char)(c + ('a' - 'A')) : c;
+}
+
 static inline int is_vcs_name(const char *name) {
-    return (name[0] == '.' &&
-            ((name[1] == 'g' && name[2] == 'i' && name[3] == 't' && name[4] == '\0') ||
-             (name[1] == 'h' && name[2] == 'g' && name[3] == '\0') ||
-             (name[1] == 's' && name[2] == 'v' && name[3] == 'n' && name[4] == '\0')));
+    if (name[0] != '.') return 0;
+    unsigned char c1 = ascii_lower((unsigned char)name[1]);
+    if (c1 == '\0') return 0;
+    unsigned char c2 = ascii_lower((unsigned char)name[2]);
+    if (c2 == '\0') return 0;
+    unsigned char c3 = ascii_lower((unsigned char)name[3]);
+    if (c3 == '\0') return c1 == 'h' && c2 == 'g';
+    if (name[4] != '\0') return 0;
+    return (c1 == 'g' && c2 == 'i' && c3 == 't') || (c1 == 's' && c2 == 'v' && c3 == 'n');
 }
 
 typedef struct {

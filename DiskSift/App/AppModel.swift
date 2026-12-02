@@ -9,7 +9,8 @@ final class AppModel: ObservableObject {
     @Published private(set) var isScanning = false
     @Published private(set) var scanProgress: ScanProgress?
     @Published var destination: AppDestination? = .overview
-    @Published var pendingQuickCleanup: [Artifact]?
+    @Published private(set) var pendingQuickCleanup: [Artifact]?
+    @Published private(set) var isMenuBarCleanupReview = false
     @Published var selectedArtifactIDs = Set<Artifact.ID>()
     @Published var errorMessage: String?
     @Published var noticeMessage: String?
@@ -63,6 +64,7 @@ final class AppModel: ObservableObject {
     private var scanTask: Task<Void, Never>?
     private var volumeTask: Task<Void, Never>?
     private var scanGeneration = UUID()
+    private var maintainedContentIndex: String?
 
     static let freshnessInterval: TimeInterval = 6 * 60 * 60
     private static let rootsDefaultsKey = "scanRootPaths"
@@ -109,17 +111,14 @@ final class AppModel: ObservableObject {
                 try? await Task.sleep(for: .seconds(60))
                 guard !Task.isCancelled else { break }
                 self?.refreshVolume()
-                if self?.isSnapshotStale == true {
-                    self?.startScan()
-                }
             }
         }
 
         Task { [weak self] in
             guard let self else { return }
-            await self.upgradeClassification()
-            await self.refreshTrash()
-            if self.snapshot.finishedAt == .distantPast || self.isSnapshotStale {
+            // Cached results stay usable until the developer asks for a scan.
+            // Trash and file-index maintenance belong to their respective views.
+            if self.snapshot.finishedAt == .distantPast {
                 self.startScan()
             }
         }
@@ -232,22 +231,28 @@ final class AppModel: ObservableObject {
         selectedArtifactIDs.removeAll()
     }
 
-    func requestQuickCleanup() {
+    func requestQuickCleanup(navigateToCleanup: Bool = true) {
         guard !isCleanupBlocked, !isReviewingDeletion, !isShowingSetup, !snapshot.artifacts.isEmpty else { return }
-        isReviewingDeletion = true
-        destination = .reclaim
-        pendingQuickCleanup = snapshot.artifacts.sorted { $0.allocatedBytes > $1.allocatedBytes }
+        requestCleanup(snapshot.artifacts.sorted { $0.allocatedBytes > $1.allocatedBytes },
+                       navigateToCleanup: navigateToCleanup)
     }
 
-    func requestCleanup(_ artifacts: [Artifact]) {
-        guard !isCleanupBlocked, !isReviewingDeletion else {
+    func requestCleanup(_ artifacts: [Artifact], navigateToCleanup: Bool = true) {
+        guard !isCleanupBlocked, !isReviewingDeletion, !isShowingSetup else {
             errorMessage = "Another file operation is in progress."
             return
         }
         guard !artifacts.isEmpty else { return }
         isReviewingDeletion = true
-        destination = .reclaim
+        isMenuBarCleanupReview = !navigateToCleanup
+        if navigateToCleanup { destination = .reclaim }
         pendingQuickCleanup = artifacts
+    }
+
+    func cancelCleanupReview() {
+        pendingQuickCleanup = nil
+        isReviewingDeletion = false
+        isMenuBarCleanupReview = false
     }
 
     func prepareCleanup(_ artifacts: [Artifact], allowingActiveOutput: Bool = false) async throws -> InteractiveCleanupPlan {
@@ -278,6 +283,7 @@ final class AppModel: ObservableObject {
         }
         let artifactIDs = Set(plan.artifacts.map(\.id))
         reclaimingArtifactIDs.formUnion(artifactIDs)
+        cancelCleanupReview()
         defer { reclaimingArtifactIDs.subtract(artifactIDs) }
         errorMessage = nil
         noticeMessage = nil
@@ -364,17 +370,18 @@ final class AppModel: ObservableObject {
     private func reconcileRemovedPaths(_ paths: [String]) async {
         guard !paths.isEmpty else { return }
         removedContentPaths.formUnion(paths)
+        let previousContent = snapshot.content
         let coverageErrors = snapshot.content.errorsSkipped
         snapshot.content = snapshot.content.removing(paths: paths)
         contentRevision += 1
         if let path = snapshot.content.indexPath {
             do {
-                let inventory = try await Task.detached(priority: .utility) {
+                let inventory = try await Task.detached(priority: .utility) { () throws -> ContentInventory? in
                     let index = try ContentIndex(path: path)
-                    try index.remove(paths: paths)
+                    guard try index.remove(paths: paths) else { return nil }
                     return try index.inventory()
                 }.value
-                snapshot.content = inventory
+                snapshot.content = inventory ?? previousContent
                 snapshot.content.errorsSkipped = coverageErrors
                 contentRevision += 1
             } catch { errorMessage = "Items removed, but the saved file index could not be updated." }
@@ -385,10 +392,11 @@ final class AppModel: ObservableObject {
 
     func upgradeClassification() async {
         guard !isBusy, let path = snapshot.content.indexPath else { return }
+        let pendingRemovals = snapshot.content.removedPaths ?? []
+        guard path != maintainedContentIndex || !pendingRemovals.isEmpty else { return }
         isUpdatingInventory = true
         defer { finishInventoryUpdate() }
         let coverageErrors = snapshot.content.errorsSkipped
-        let pendingRemovals = snapshot.content.removedPaths ?? []
         do {
             let inventory = try await Task.detached(priority: .utility) {
                 let index = try ContentIndex(path: path)
@@ -400,6 +408,7 @@ final class AppModel: ObservableObject {
             snapshot.content.errorsSkipped = coverageErrors
             contentRevision += 1
             try snapshotStore.save(snapshot)
+            maintainedContentIndex = path
         } catch { errorMessage = "Couldn’t update saved file classifications." }
     }
 

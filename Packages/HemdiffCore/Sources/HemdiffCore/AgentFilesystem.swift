@@ -297,11 +297,14 @@ struct ArtifactFilesystem {
       guard depth <= maximumDepth else {
         throw AgentServiceError.refused("Build output is nested too deeply to delete")
       }
-      for name in try directory.names() {
+      let names = try directory.names()
+      // Check the whole directory's names before touching any of its contents,
+      // so even entries sorting before .git stay intact in a nested repository.
+      guard !names.contains(where: { [".git", ".hg", ".svn"].contains($0.lowercased()) }) else {
+        throw AgentServiceError.refused("Nested version-control data cannot be cleaned")
+      }
+      for name in names {
         if cancelled() { throw CancellationError() }
-        guard ![".git", ".hg", ".svn"].contains(name) else {
-          throw AgentServiceError.refused("Nested version-control data cannot be cleaned")
-        }
         let entry = try directory.stat(name)
         guard entry.mountID == expected.mountID,
           entry.directory || entry.regular || entry.symbolicLink

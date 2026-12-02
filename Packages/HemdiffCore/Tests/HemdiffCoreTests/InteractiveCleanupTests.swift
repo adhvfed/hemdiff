@@ -1,5 +1,12 @@
 import Foundation
 import XCTest
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 @testable import HemdiffCore
 
@@ -177,6 +184,86 @@ final class InteractiveCleanupTests: XCTestCase {
     XCTAssertFalse(service.execute(plan).failures.isEmpty)
     XCTAssertTrue(FileManager.default.fileExists(atPath: artifact.path))
   }
+  func testStreamingCleanupPreservesNestedRepositoryAndContinuesOtherFolders() throws {
+    let (home, artifact) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let nested = artifact.url.appendingPathComponent("nested")
+    try FileManager.default.createDirectory(
+      at: nested.appendingPathComponent(".git"), withIntermediateDirectories: true)
+    // This name sorts before .git; the repository must be recognized before deletion.
+    let source = nested.appendingPathComponent("!keep.swift")
+    try Data("source".utf8).write(to: source)
+    let otherOutput = artifact.projectURL.appendingPathComponent("node_modules")
+    try FileManager.default.createDirectory(at: otherOutput, withIntermediateDirectories: true)
+    try Data("dependency".utf8).write(to: otherOutput.appendingPathComponent("output"))
+    let other = Artifact(
+      kind: .nodeModules, path: otherOutput.path, projectPath: artifact.projectPath,
+      allocatedBytes: 0, createdAt: nil, modifiedAt: nil,
+      fileIdentity: try ArtifactFileIdentity.capture(at: otherOutput))
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+    let plan = try service.prepare([artifact, other], allowingActiveOutput: true)
+    let result = service.execute(plan)
+    XCTAssertEqual(result.reclaimedIDs, [other.id])
+    XCTAssertNotNil(result.failures[artifact.id])
+    XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "source")
+    XCTAssertTrue(FileManager.default.fileExists(atPath: nested.appendingPathComponent(".git").path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: other.path))
+  }
+
+  func testStreamingCleanupRefusesSpecialFilesWithoutDeletingSiblings() throws {
+    let (home, artifact) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let pipe = artifact.url.appendingPathComponent("z-pipe")
+    XCTAssertEqual(mkfifo(pipe.path, 0o600), 0)
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+    let plan = try service.prepare([artifact], allowingActiveOutput: true)
+    let result = service.execute(plan)
+    XCTAssertTrue(result.reclaimedIDs.isEmpty)
+    XCTAssertEqual(result.reclaimedBytes, 0)
+    XCTAssertTrue(result.failures[artifact.id]?.contains("Mounts and special files") == true)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: pipe.path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: artifact.url.appendingPathComponent("output").path))
+  }
+
+  func testStreamingCleanupRechecksGitIndexAfterReview() throws {
+    let (home, artifact) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+    let plan = try service.prepare([artifact], allowingActiveOutput: true)
+    XCTAssertEqual(try HostCommand.run(["/usr/bin/git", "-C", artifact.projectPath, "init", "-q"]).0, 0)
+    XCTAssertEqual(try HostCommand.run(["/usr/bin/git", "-C", artifact.projectPath, "add", ".next/output"]).0, 0)
+    let result = service.execute(plan)
+    XCTAssertTrue(result.reclaimedIDs.isEmpty)
+    XCTAssertTrue(result.failures[artifact.id]?.contains("Git-tracked") == true)
+    XCTAssertEqual(
+      try String(contentsOf: artifact.url.appendingPathComponent("output"), encoding: .utf8), "original")
+  }
+
+  func testUnavailableCachedFolderDoesNotBlockOtherSelectedOutput() throws {
+    let (home, unavailable) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    try FileManager.default.removeItem(at: unavailable.url)
+    let output = unavailable.projectURL.appendingPathComponent("node_modules")
+    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+    let available = Artifact(
+      kind: .nodeModules, path: output.path, projectPath: unavailable.projectPath,
+      allocatedBytes: 4096, createdAt: nil, modifiedAt: nil,
+      fileIdentity: try ArtifactFileIdentity.capture(at: output))
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+    let plan = try service.prepare([unavailable, available], allowingActiveOutput: true)
+    XCTAssertEqual(plan.skippedArtifactCount, 1)
+    XCTAssertEqual(plan.estimatedBytes, available.allocatedBytes)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: available.path), "Review must not delete")
+    let result = service.execute(plan)
+    XCTAssertEqual(result.reclaimedIDs, [available.id])
+    XCTAssertNotNil(result.failures[unavailable.id])
+    XCTAssertFalse(FileManager.default.fileExists(atPath: available.path))
+  }
+
   func testExpiredReviewCannotDelete() throws {
     let (home, artifact) = try fixture()
     defer { try? FileManager.default.removeItem(at: home) }

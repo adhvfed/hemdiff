@@ -210,7 +210,9 @@ final class ContentIndex {
         return ContentPage(items: items, count: countRows.first ?? 0)
     }
 
-    func remove(paths: [String]) throws {
+    @discardableResult
+    func remove(paths: [String]) throws -> Bool {
+        var changed = false
         try execute("BEGIN TRANSACTION")
         do {
             for path in Set(paths) {
@@ -218,8 +220,10 @@ final class ContentIndex {
                 let prefix = path.hasSuffix("/") ? path : path + "/"
                 _ = try rows("DELETE FROM files WHERE path = ? OR (path >= ? AND path < ?)",
                              values: [path, prefix, String(prefix.dropLast()) + "0"]) { _ in 0 }
+                changed = changed || sqlite3_changes(database) > 0
             }
             try execute("COMMIT")
+            return changed
         } catch { try? execute("ROLLBACK"); throw error }
     }
 

@@ -12,7 +12,8 @@ final class ContentIndexUpdateTests: XCTestCase {
             try index.append(ContentItem(path: name, kind: .other, allocatedBytes: 10, modifiedAt: nil, isPackage: false))
         }
         try index.finish()
-        try index.remove(paths: ["/root/a%_"])
+        XCTAssertTrue(try index.remove(paths: ["/root/a%_"]))
+        XCTAssertFalse(try index.remove(paths: ["/root/a%_"]))
         let inventory = try index.inventory()
         XCTAssertEqual(inventory.count, 2)
         XCTAssertEqual(inventory.allocatedBytes, 20)

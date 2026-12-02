@@ -30,11 +30,12 @@ output path and the project marker next to it is a real file, not a symlink.
 Terraform state, backend metadata and lockfiles are kept. Folders with custom
 names such as `cache` or `dist` are never offered automatically.
 
-Before a folder is deleted, Hemdiff checks it again: the folder must still be
-the same folder, the marker must still be there, nothing inside may be tracked
-by Git, and no nested repository or mount point may be inside it. Stop running
-builds and dev servers first. Deletion is permanent, and a folder that fails a
-check is skipped and reported.
+Cleanup reviews the cached list inline, then checks the folder identity, project
+marker, Git index, and subtree safety before deleting, without keeping an
+in-memory inventory of every file. Links are never followed, and nested
+repositories and mount points are protected. Stop running builds and dev servers
+first. Deletion is permanent; failures are reported and other selected folders
+can still be cleaned.
 
 ## Finding projects
 
@@ -48,8 +49,10 @@ Git worktrees are followed from the repositories Hemdiff finds. Each checkout's
 build output is listed on its own, and cleanup only ever touches the output
 folder, never the checkout or the `.git` data.
 
-Scans run at low priority, are cached between launches, and refresh on their own
-after six hours while the app is open. Disk capacity refreshes without a scan.
+Scans run at low priority and are cached between launches. After the first scan,
+use **Scan Now** when you want updated results; stale results remain available for
+cleanup. Disk capacity refreshes without a scan. Trash is measured only when you
+open its view, and the saved file index is maintained when you open Files.
 
 ## Files and Trash
 
@@ -68,7 +71,8 @@ Access before the app can read Trash.
 
 The menu bar item shows **Scan Now**, **Clean Build Output…** and the five
 projects with the most build output. Each project has a cleanup action that
-confirms its folders before deleting them. **View → Show Menu Bar Icon** brings
+confirms its folders inside the menu-bar panel, without opening another window.
+**View → Show Menu Bar Icon** brings
 the item back if you hid it.
 
 ## Command line and MCP
@@ -105,6 +109,16 @@ To install a local build over a previous one:
 ```sh
 python3 tools/install-app.py PATH/TO/Hemdiff.app
 ```
+
+To build a universal app and a drag-to-Applications disk image:
+
+```sh
+python3 -B tools/package-app.py --output build/releases/1.0-local
+```
+
+This produces an ad-hoc-signed local build, checksums, and a build record.
+See [Packaging Hemdiff](docs/releases.md) for verification and the Developer ID
+signing and notarization path for public downloads.
 
 ## Tests
 

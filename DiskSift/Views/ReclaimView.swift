@@ -4,11 +4,6 @@ struct ReclaimView: View {
     @EnvironmentObject private var model: AppModel
     @State private var family = "All tools"
     @State private var search = ""
-    @State private var confirmsReclaim = false
-    @State private var pending: [Artifact] = []
-    @State private var reviewPlan: InteractiveCleanupPlan?
-    @State private var preparationError: String?
-    @State private var preparationAttempt = 0
     @State private var groupByProject = true
     @State private var collapsed = Set<String>()
 
@@ -114,81 +109,99 @@ struct ReclaimView: View {
             }
         }.padding(24)
         .safeAreaInset(edge: .bottom, spacing: 0) {
-            if !model.snapshot.artifacts.isEmpty {
-            HStack(spacing: 14) {
-                Image(systemName: "shippingbox.fill").font(.title2).foregroundStyle(DiskSiftTheme.node)
-                VStack(alignment: .leading, spacing: 3) {
-                    Text("\(model.selectedArtifacts.count) checked · \(ByteText.string(model.selectedBytes))").font(.callout.weight(.semibold)).monospacedDigit()
-                    Text("Stop running builds and dev servers before cleanup.").font(.caption).foregroundStyle(.secondary)
-                }
-                Spacer()
-                Button("Clear") { model.deselectAll() }.disabled(model.selectedArtifactIDs.isEmpty)
-                Button("Delete Build Output…") { model.requestCleanup(model.selectedArtifacts) }
-                    .buttonStyle(HemdiffButtonStyle(emphasis: .primary)).tint(DiskSiftTheme.node)
-                    .disabled(model.selectedArtifactIDs.isEmpty || model.isCleanupBlocked)
-            }.padding(.horizontal, 28).padding(.vertical, 18).background(.bar).overlay(alignment: .top) { Divider() }
+            if let pending = model.pendingQuickCleanup, !model.isMenuBarCleanupReview {
+                BuildCleanupReview(artifacts: pending)
+                    .padding(24)
+                    .background(.bar)
+                    .overlay(alignment: .top) { Divider() }
+            } else if !model.snapshot.artifacts.isEmpty {
+                HStack(spacing: 14) {
+                    Image(systemName: "shippingbox.fill").font(.title2).foregroundStyle(DiskSiftTheme.node)
+                    VStack(alignment: .leading, spacing: 3) {
+                        Text("\(model.selectedArtifacts.count) checked · \(ByteText.string(model.selectedBytes))").font(.callout.weight(.semibold)).monospacedDigit()
+                        Text("Stop running builds and dev servers before cleanup.").font(.caption).foregroundStyle(.secondary)
+                    }
+                    Spacer()
+                    Button("Clear") { model.deselectAll() }.disabled(model.selectedArtifactIDs.isEmpty)
+                    Button("Delete Build Output…") { model.requestCleanup(model.selectedArtifacts) }
+                        .buttonStyle(HemdiffButtonStyle(emphasis: .primary)).tint(DiskSiftTheme.node)
+                        .disabled(model.selectedArtifactIDs.isEmpty || model.isCleanupBlocked)
+                }.padding(.horizontal, 28).padding(.vertical, 18).background(.bar).overlay(alignment: .top) { Divider() }
             }
         }
         .navigationTitle("Cleanup")
-        .onChange(of: model.pendingQuickCleanup, initial: true) { _, requested in
-            guard let requested else { return }
-            reviewPlan = nil
-            preparationError = nil
-            pending = requested
-            model.pendingQuickCleanup = nil
-            confirmsReclaim = true
+        .onDisappear {
+            if !model.isMenuBarCleanupReview { model.cancelCleanupReview() }
         }
-        .sheet(isPresented: $confirmsReclaim) {
-            VStack(alignment: .leading, spacing: 18) {
-                Text("Delete build output?").font(.title2.weight(.semibold))
-                Text("\(pending.count) \(pending.count == 1 ? "folder" : "folders") · \(ByteText.string(reviewPlan?.estimatedBytes ?? pending.reduce(0) { $0 + $1.allocatedBytes })) estimated").font(.title3)
-                ScrollView {
-                    VStack(alignment: .leading, spacing: 12) {
-                        ForEach(pending) { artifact in
-                            VStack(alignment: .leading, spacing: 3) {
-                                Text(artifact.path.abbreviatingHome).font(.callout.weight(.medium))
-                                Text(artifact.kind.consequence).font(.caption).foregroundStyle(.secondary)
-                            }
-                        }
-                    }
-                }.frame(maxHeight: 240)
-                if model.isPreparingCleanup {
-                    HStack { ProgressView().controlSize(.small); Text("Checking folders before cleanup…") }
-                }
-                if let preparationError {
-                    Text(preparationError).foregroundStyle(.red).textSelection(.enabled)
-                    Button("Check Again") { preparationAttempt += 1 }
-                        .disabled(model.isCleanupBlocked)
-                }
-                Text("Stop running builds and dev servers before cleanup. Deletion skips Trash and cannot be undone.")
-                    .font(.callout).foregroundStyle(.secondary)
-                HStack {
-                    Spacer()
-                    Button("Cancel") { confirmsReclaim = false }.keyboardShortcut(.cancelAction)
-                    Button("Delete Permanently", role: .destructive) {
-                        guard let reviewed = reviewPlan else { return }
-                        confirmsReclaim = false
-                        Task { await model.reclaimReviewed(reviewed) }
-                    }.buttonStyle(HemdiffButtonStyle(emphasis: .destructive)).disabled(model.isCleanupBlocked || reviewPlan == nil)
-                }
-            }.padding(24).frame(width: 560).buttonStyle(HemdiffButtonStyle())
-                .task(id: preparationAttempt) {
-                    reviewPlan = nil
-                    preparationError = nil
-                    do {
-                        let plan = try await model.prepareCleanup(pending, allowingActiveOutput: true)
-                        try Task.checkCancellation()
-                        reviewPlan = plan
-                    } catch is CancellationError {} catch {
-                        preparationError = error.localizedDescription
+    }
+}
+
+/// Review cached results in the current surface; preparation only checks roots and markers.
+struct BuildCleanupReview: View {
+    let artifacts: [Artifact]
+    @EnvironmentObject private var model: AppModel
+    @State private var plan: InteractiveCleanupPlan?
+    @State private var error: String?
+
+    private var bytes: Int64 {
+        plan?.estimatedBytes ?? artifacts.reduce(0) { $0 + $1.allocatedBytes }
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("Delete build output?").font(.headline)
+                Spacer()
+                Text(ByteText.compact(bytes)).font(.headline).monospacedDigit()
+            }
+            Text("\(artifacts.count) selected \(artifacts.count == 1 ? "folder" : "folders") · estimated size")
+                .font(.caption).foregroundStyle(.secondary)
+            ScrollView {
+                LazyVStack(alignment: .leading, spacing: 8) {
+                    ForEach(artifacts) { artifact in
+                        Text(artifact.path.abbreviatingHome)
+                            .font(.caption).textSelection(.enabled)
+                            .frame(maxWidth: .infinity, alignment: .leading)
                     }
                 }
-                .onAppear { model.isReviewingDeletion = true }
-                .onDisappear {
-                    model.isReviewingDeletion = false
-                    reviewPlan = nil
-                    pending = []
+            }.frame(height: min(120, CGFloat(artifacts.count) * 28))
+            Text("Stop builds and dev servers first. Deletion skips Trash and cannot be undone.")
+                .font(.caption).foregroundStyle(.secondary)
+            if plan == nil && error == nil {
+                HStack(spacing: 8) {
+                    ProgressView().controlSize(.small)
+                    Text("Checking selected folders…").font(.caption).foregroundStyle(.secondary)
                 }
+            }
+            if let plan, plan.skippedArtifactCount > 0 {
+                Text("\(plan.skippedArtifactCount) unavailable \(plan.skippedArtifactCount == 1 ? "folder will" : "folders will") be skipped.")
+                    .font(.caption).foregroundStyle(.secondary)
+            }
+            if let error {
+                Text(error).font(.caption).foregroundStyle(.red).textSelection(.enabled)
+            }
+            HStack {
+                Button("Cancel") { model.cancelCleanupReview() }
+                    .keyboardShortcut(.cancelAction)
+                Spacer()
+                Button("Delete Permanently", role: .destructive) {
+                    guard let plan else { return }
+                    Task { await model.reclaimReviewed(plan) }
+                }
+                .buttonStyle(HemdiffButtonStyle(emphasis: .destructive))
+                .disabled(plan == nil || plan?.skippedArtifactCount == artifacts.count || model.isCleanupBlocked)
+            }
+        }
+        .task(id: artifacts.map(\.id)) {
+            plan = nil
+            error = nil
+            do {
+                let prepared = try await model.prepareCleanup(artifacts, allowingActiveOutput: true)
+                try Task.checkCancellation()
+                plan = prepared
+            } catch is CancellationError {} catch {
+                self.error = error.localizedDescription
+            }
         }
     }
 }

@@ -32,7 +32,7 @@ struct OverviewView: View {
                 HStack(alignment: .top, spacing: 14) {
                     recoveryCard("Build output", subtitle: model.snapshot.artifacts.isEmpty ? "No build output to clean" : "\(model.snapshot.artifacts.count) folders · Can be rebuilt",
                                  bytes: model.snapshot.artifactBytes, icon: "shippingbox", color: DiskSiftTheme.node, action: openReclaim)
-                    recoveryCard("Trash", subtitle: model.trashSnapshot.hasEstimate ? "\(model.trashSnapshot.items.count) \(model.trashSnapshot.items.count == 1 ? "item" : "items") · Empty to reclaim" : "Allow access to measure",
+                    recoveryCard("Trash", subtitle: model.trashSnapshot.hasEstimate ? "\(model.trashSnapshot.items.count) \(model.trashSnapshot.items.count == 1 ? "item" : "items") · Empty to reclaim" : "Open to measure",
                                  bytes: model.trashSnapshot.bytes, icon: "trash", color: DiskSiftTheme.rust,
                                  available: model.trashSnapshot.hasEstimate, action: openTrash)
                 }

@@ -4,13 +4,14 @@ import SwiftUI
 
 /// Own the native status item for the lifetime of the app, independently of windows.
 @MainActor
-final class MenuBarController: NSObject, NSApplicationDelegate {
+final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private(set) var statusItem: NSStatusItem?
     private let defaults: UserDefaults
     private let autosaveName: String
     private let popover = NSPopover()
     private var defaultsObservation: AnyCancellable?
     private var openMainWindow: (() -> Void)?
+    private weak var model: AppModel?
 
     override convenience init() {
         self.init(defaults: .standard, autosaveName: "HemdiffQuickActions")
@@ -24,14 +25,10 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
     }
 
     func install(model: AppModel, openMainWindow: @escaping () -> Void) {
+        self.model = model
         self.openMainWindow = openMainWindow
         popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView:
-            MenuBarPanel(openMainWindow: { [weak self] in
-                self?.popover.performClose(nil)
-                self?.openMainWindow?()
-            }).environmentObject(model)
-        )
+        popover.delegate = self
         updateVisibility()
         diagnose("install")
         if defaultsObservation == nil {
@@ -106,13 +103,28 @@ final class MenuBarController: NSObject, NSApplicationDelegate {
 
     @objc private func togglePanel() {
         guard let button = statusItem?.button else { return }
-        guard popover.contentViewController != nil else {
+        guard let model else {
             NSApp.activate(ignoringOtherApps: true)
             MainWindow.existing()?.makeKeyAndOrderFront(nil)
             return
         }
-        if popover.isShown { popover.performClose(nil) }
-        else { popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY) }
+        if popover.isShown {
+            popover.performClose(nil)
+        } else {
+            // Hidden quick actions do not need a live SwiftUI view tree.
+            popover.contentViewController = NSHostingController(rootView:
+                MenuBarPanel(openMainWindow: { [weak self] in
+                    self?.popover.performClose(nil)
+                    self?.openMainWindow?()
+                }).environmentObject(model)
+            )
+            popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        if model?.isMenuBarCleanupReview == true { model?.cancelCleanupReview() }
+        popover.contentViewController = nil
     }
 
     func removeStatusItem() {

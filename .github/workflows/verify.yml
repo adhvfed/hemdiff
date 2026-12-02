@@ -22,6 +22,18 @@ jobs:
         run: xcodebuild -project DiskSift.xcodeproj -scheme DiskSift -destination 'platform=macOS' -derivedDataPath build/app-tests test CODE_SIGNING_ALLOWED=NO
       - name: Build command-line distribution
         run: tools/build-agent.sh
+      - name: Package universal Mac app
+        run: python3 -B tools/package-app.py --output build/releases/local
+      - name: Keep local test package
+        uses: actions/upload-artifact@v4
+        with:
+          name: Hemdiff-macOS-universal-local
+          path: |
+            build/releases/local/*.dmg
+            build/releases/local/SHA256SUMS
+            build/releases/local/build.json
+            build/releases/local/Read Me.txt
+          if-no-files-found: error
   linux:
     runs-on: ubuntu-24.04
     container:

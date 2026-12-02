@@ -7,7 +7,9 @@ public struct InteractiveCleanupPlan: Sendable {
   public let expiresAt: Date
   public let estimatedBytes: Int64
   public let allowsActiveOutput: Bool
+  public var skippedArtifactCount: Int { preparationFailures.count }
   fileprivate let snapshots: [String: ArtifactStamp]
+  fileprivate let preparationFailures: [String: String]
   fileprivate let serviceID: UUID
 }
 
@@ -51,7 +53,7 @@ public struct InteractiveCleanup: Sendable {
       return try ArtifactFilesystem.snapshot(
         artifact, quietInterval: quietInterval, now: Date(),
         cancelled: cancelled, validatedKnownContainer: artifact.kind.isKnownContainerArtifact,
-        allowingContentChanges: allowingActiveOutput)
+        allowingContentChanges: allowingActiveOutput, rootOnly: allowingActiveOutput)
     } catch is CancellationError { throw CancellationError() } catch {
       throw AgentServiceError.refused("\(artifact.path): \(error.localizedDescription)")
     }
@@ -93,18 +95,25 @@ public struct InteractiveCleanup: Sendable {
       // that confirmation wait for a recursive walk of a potentially enormous
       // dependency tree; the fast C preflight runs after Delete is pressed.
       var snapshots: [String: ArtifactStamp] = [:]
+      var failures: [String: String] = [:]
       for artifact in artifacts {
         if cancelled() { throw CancellationError() }
-        try validator.validate(artifact)
-        snapshots[artifact.id] = try ArtifactFilesystem.snapshot(
-          artifact, quietInterval: 0, now: Date(), cancelled: cancelled,
-          validatedKnownContainer: artifact.kind.isKnownContainerArtifact,
-          allowingContentChanges: true, rootOnly: true)
+        do {
+          try validator.validate(artifact)
+          snapshots[artifact.id] = try ArtifactFilesystem.snapshot(
+            artifact, quietInterval: 0, now: Date(), cancelled: cancelled,
+            validatedKnownContainer: artifact.kind.isKnownContainerArtifact,
+            allowingContentChanges: true, rootOnly: true)
+        } catch is CancellationError { throw CancellationError() } catch {
+          failures[artifact.id] = "\(artifact.path): \(error.localizedDescription)"
+        }
       }
       return .init(
         artifacts: artifacts, expiresAt: Date().addingTimeInterval(lifetime),
-        estimatedBytes: artifacts.reduce(0) { $0 + max(0, $1.allocatedBytes) },
-        allowsActiveOutput: true, snapshots: snapshots, serviceID: serviceID)
+        estimatedBytes: artifacts.filter { snapshots[$0.id] != nil }
+          .reduce(0) { $0.addingClamped(max(0, $1.allocatedBytes)) },
+        allowsActiveOutput: true, snapshots: snapshots, preparationFailures: failures,
+        serviceID: serviceID)
     }
 
     var snapshots: [String: ArtifactStamp] = [:]
@@ -126,7 +135,8 @@ public struct InteractiveCleanup: Sendable {
     }
     return .init(
       artifacts: artifacts, expiresAt: Date().addingTimeInterval(lifetime),
-      estimatedBytes: bytes, allowsActiveOutput: allowingActiveOutput, snapshots: snapshots, serviceID: serviceID)
+      estimatedBytes: bytes, allowsActiveOutput: allowingActiveOutput, snapshots: snapshots,
+      preparationFailures: [:], serviceID: serviceID)
   }
 
   public func execute(_ plan: InteractiveCleanupPlan, cancelled: () -> Bool = { false })
@@ -144,8 +154,12 @@ public struct InteractiveCleanup: Sendable {
           // Fast interactive plans are validated independently. One unavailable
           // artifact must not prevent reclaiming the other selected artifacts.
           // Location/marker/Git checks are O(1), followed by multi-threaded C
-          // preflight (nested VCS/mounts/depth) and parallel no-follow deletion.
+          // preflight (nested VCS/mounts/depth/special files) and parallel no-follow deletion.
           for artifact in plan.artifacts {
+            if let refusal = plan.preparationFailures[artifact.id] {
+              failures[artifact.id] = refusal
+              continue
+            }
             guard Date() < plan.expiresAt else {
               failures[artifact.id] = "Cleanup review expired. Review the folders again."
               continue
@@ -157,8 +171,12 @@ public struct InteractiveCleanup: Sendable {
                 throw AgentServiceError.refused(
                   "Build output location or project marker changed after review.")
               }
-              bytes += try ArtifactFilesystem.removeActiveFast(
+              guard Date() < plan.expiresAt else {
+                throw AgentServiceError.refused("Cleanup review expired. Review the folders again.")
+              }
+              let removedBytes = try ArtifactFilesystem.removeActiveFast(
                 artifact, stamp: current, cancelled: cancelled)
+              bytes = bytes.addingClamped(removedBytes)
               removed.insert(artifact.id)
             } catch is CancellationError {
               throw CancellationError()

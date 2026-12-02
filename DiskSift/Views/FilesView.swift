@@ -93,6 +93,7 @@ struct FilesView: View {
                 .keyboardShortcut("y", modifiers: .command).disabled(focusedItem == nil).hidden()
         }
         .onChange(of: review.checked.isEmpty) { _, empty in if empty { checkedOnly = false } }
+        .task { await model.upgradeClassification() }
         .task(id: queryKey) {
             if !review.search.isEmpty { try? await Task.sleep(for: .milliseconds(180)) }
             guard !Task.isCancelled else { return }
