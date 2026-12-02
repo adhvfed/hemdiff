@@ -1,4 +1,5 @@
 import Foundation
+import HemdiffCore
 
 struct ScanConfiguration: Sendable {
     let automaticDiscoveryRoot: URL?
@@ -72,107 +73,265 @@ struct ProjectLocator: Sendable {
         "target",
     ]
 
+    private static let buildComponents: Set<String> = [
+        "target", "node_modules", ".next", ".build", "DerivedData", ".git",
+    ]
+
+    private static let singleFolderArtifactKinds: [String: [ArtifactKind]] = {
+        var map: [String: [ArtifactKind]] = [:]
+        for kind in ArtifactKind.allCases where !kind.isKnownContainerArtifact && !kind.folderName.contains("/") {
+            map[kind.folderName, default: []].append(kind)
+        }
+        return map
+    }()
+
+    private static let markerFileArtifactKinds: [String: [ArtifactKind]] = {
+        var map: [String: [ArtifactKind]] = [:]
+        for kind in ArtifactKind.allCases where !kind.isKnownContainerArtifact {
+            for marker in kind.markerNames {
+                map[marker, default: []].append(kind)
+            }
+        }
+        return map
+    }()
+
+    private static let spotlightFolderArtifactKind: [String: ArtifactKind] = {
+        var map: [String: ArtifactKind] = [:]
+        for kind in ArtifactKind.allCases where !kind.isKnownContainerArtifact && !kind.folderName.contains("/") {
+            if map[kind.folderName] == nil {
+                map[kind.folderName] = kind
+            }
+        }
+        return map
+    }()
+
+    private static let markerOrFolderArtifactKinds: [String: [ArtifactKind]] = {
+        var map: [String: [ArtifactKind]] = [:]
+        for kind in ArtifactKind.allCases where !kind.isKnownContainerArtifact {
+            for marker in kind.markerNames {
+                if !map[marker, default: []].contains(kind) {
+                    map[marker, default: []].append(kind)
+                }
+            }
+            if !kind.folderName.contains("/") {
+                if !map[kind.folderName, default: []].contains(kind) {
+                    map[kind.folderName, default: []].append(kind)
+                }
+            }
+        }
+        return map
+    }()
+
     static func xcodeDerivedDataRoot(in home: URL) -> URL {
         ArtifactContainers.xcodeDerivedDataRoot(in: home)
+    }
+
+    private struct AutomaticDiscoveryResult: Sendable {
+        var markers = Set<ProjectMarker>()
+        var repositories = Set<URL>()
+        var errorsSkipped = 0
+        var cancelled = false
     }
 
     func locate(
         configuration: ScanConfiguration,
         contentIndex: ContentIndex? = nil,
-        progress: @escaping @Sendable (ScanProgress) -> Void = { _ in }
+        isCancelled: @escaping @Sendable () -> Bool = { Task.isCancelled },
+        progress: @escaping @Sendable (ScanProgress) -> Void = { _ in },
+        onEarlyMarkers: (@Sendable ([ProjectMarker]) -> Void)? = nil
     ) throws -> ProjectDiscovery {
         var markers = Set<ProjectMarker>()
         var errorsSkipped = 0
         var repositories = Set<URL>()
-        var content = ContentInventoryBuilder(index: contentIndex)
+        let explicitRoots = ArtifactScanner.normalizedRoots(configuration.explicitRoots)
+        let sink = WalkSink(content: ContentInventoryBuilder(index: contentIndex), progress: progress)
 
-        if let automaticRoot = configuration.automaticDiscoveryRoot {
-            do {
-                let paths = try indexedPaths(automaticRoot)
-                for path in paths {
-                    try Task.checkCancellation()
-                    let url = URL(fileURLWithPath: path)
-                    let artifactKind = Self.artifactKind(for: url)
-                    let isGitMarker = url.lastPathComponent == ".git" || url.lastPathComponent == "HEAD"
-                    guard !Self.isAutomaticallyExcluded(
-                        isGitMarker ? url.deletingLastPathComponent() : url,
-                        home: automaticRoot,
-                        allowingArtifactKind: artifactKind
-                    )
-                    else {
-                        continue
+        let explicitLock = NSLock()
+        var explicitMarkers = Set<ProjectMarker>()
+        var explicitRepositories = Set<URL>()
+        var explicitErrors = 0
+        var explicitError: Error?
+        let explicitGroup = DispatchGroup()
+
+        if !explicitRoots.isEmpty && configuration.automaticDiscoveryRoot != nil {
+            let locatorCopy = self
+            explicitGroup.enter()
+            DispatchQueue.global(qos: .utility).async {
+                defer { explicitGroup.leave() }
+                var localMarkers = Set<ProjectMarker>()
+                var localRepositories = Set<URL>()
+                var localErrors = 0
+                var caughtError: Error?
+                do {
+                    for root in explicitRoots {
+                        if isCancelled() { throw CancellationError() }
+                        let classifiesContent = !root.standardizedFileURL.pathComponents.contains { Self.buildComponents.contains($0) }
+                            && !ArtifactRules.containsArtifact(root)
+                        let fallback = try locatorCopy.walkMarkers(
+                            in: root,
+                            sink: sink,
+                            classifiesContent: classifiesContent,
+                            isCancelled: isCancelled
+                        )
+                        localMarkers.formUnion(fallback.markers)
+                        localRepositories.formUnion(fallback.repositoryRoots)
+                        localErrors += fallback.errorsSkipped
+                        sink.addErrors(fallback.errorsSkipped)
                     }
-                    if isGitMarker {
-                        repositories.insert(url.deletingLastPathComponent())
-                    } else {
-                        markers.formUnion(projectMarkers(for: url, scopeRoot: automaticRoot))
-                    }
+                } catch {
+                    caughtError = error
                 }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                errorsSkipped += 1
-            }
-
-            do {
-                markers.formUnion(try xcodeDerivedDataMarkers(in: automaticRoot))
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                errorsSkipped += 1
+                explicitLock.lock()
+                explicitMarkers = localMarkers
+                explicitRepositories = localRepositories
+                explicitErrors = localErrors
+                explicitError = caughtError
+                explicitLock.unlock()
             }
         }
 
-        for root in ArtifactScanner.normalizedRoots(configuration.explicitRoots) {
-            try Task.checkCancellation()
+        var autoResult = AutomaticDiscoveryResult()
+        if let automaticRoot = configuration.automaticDiscoveryRoot {
+            autoResult = discoverAutomatic(in: automaticRoot, isCancelled: isCancelled)
+            if let onEarlyMarkers, !autoResult.cancelled, !isCancelled(), !autoResult.markers.isEmpty {
+                onEarlyMarkers(Array(autoResult.markers))
+            }
+        } else {
+            for root in explicitRoots {
+                if isCancelled() { throw CancellationError() }
 
-            // Explicit roots inside build output must not count those bytes again as personal files.
-            let buildComponents: Set<String> = ["target", "node_modules", ".next", ".build", "DerivedData", ".git"]
-            let classifiesContent = !root.standardizedFileURL.pathComponents.contains { buildComponents.contains($0) }
-                && !ArtifactRules.containsArtifact(root)
-            let fallback = try walkMarkers(
-                in: root, content: &content, classifiesContent: classifiesContent, progress: progress
-            )
-            markers.formUnion(fallback.markers)
-            repositories.formUnion(fallback.repositoryRoots)
-            errorsSkipped += fallback.errorsSkipped
-            content.errorsSkipped += fallback.errorsSkipped
+                // Explicit roots inside build output must not count those bytes again as personal files.
+                let classifiesContent = !root.standardizedFileURL.pathComponents.contains { Self.buildComponents.contains($0) }
+                    && !ArtifactRules.containsArtifact(root)
+                let fallback = try walkMarkers(
+                    in: root,
+                    sink: sink,
+                    classifiesContent: classifiesContent,
+                    isCancelled: isCancelled
+                )
+                markers.formUnion(fallback.markers)
+                repositories.formUnion(fallback.repositoryRoots)
+                errorsSkipped += fallback.errorsSkipped
+                sink.addErrors(fallback.errorsSkipped)
+            }
         }
 
+        explicitGroup.wait()
+        if let explicitError { throw explicitError }
+        if autoResult.cancelled || isCancelled() { throw CancellationError() }
+
+        markers.formUnion(explicitMarkers)
+        repositories.formUnion(explicitRepositories)
+        errorsSkipped += explicitErrors
+        markers.formUnion(autoResult.markers)
+        repositories.formUnion(autoResult.repositories)
+        errorsSkipped += autoResult.errorsSkipped
+
+        var enclosingCache: [String: GitRepository?] = [:]
         for marker in markers {
-            try Task.checkCancellation()
-            if let repository = GitRepository.enclosing(marker.projectURL, stoppingAt: marker.scopeRoot) {
+            if isCancelled() { throw CancellationError() }
+            let cacheKey = "\(marker.projectURL.path)\0\(marker.scopeRoot.path)"
+            let repository: GitRepository?
+            if let cached = enclosingCache[cacheKey] {
+                repository = cached
+            } else {
+                let resolved = GitRepository.enclosing(marker.projectURL, stoppingAt: marker.scopeRoot)
+                enclosingCache[cacheKey] = resolved
+                repository = resolved
+            }
+            if let repository {
                 repositories.insert(repository.root)
             }
         }
+
         var pending = Array(repositories)
         var visitedRepositories = Set<String>()
         var walkedWorktrees = Set<String>()
-        while let root = pending.popLast() {
-            try Task.checkCancellation()
-            guard let repository = GitRepository.at(root),
-                  visitedRepositories.insert(repository.commonDirectory.path).inserted else { continue }
-            do {
-                for worktree in try repository.registeredWorktrees() {
-                    try Task.checkCancellation()
-                    guard let scope = Self.worktreeScope(for: worktree, configuration: configuration),
-                          let linked = GitRepository.at(worktree),
-                          linked.commonDirectory.path == repository.commonDirectory.path else { continue }
-                    guard walkedWorktrees.insert(worktree.path).inserted else { continue }
-                    if configuration.explicitRoots.contains(where: {
-                        PathSafety.contains(worktree, in: $0)
-                            && !Self.containsDependencyOrCacheComponent(worktree, relativeTo: $0)
-                    }) { continue } // Already covered by the complete explicit walk.
-                    var ignoredContent = ContentInventoryBuilder()
-                    let discovery = try walkMarkers(in: worktree, scopeRoot: scope, content: &ignoredContent, classifiesContent: false)
-                    markers.formUnion(discovery.markers)
-                    pending.append(contentsOf: discovery.repositoryRoots)
-                    errorsSkipped += discovery.errorsSkipped
+        let explicitRootPaths = configuration.explicitRoots.map { $0.standardizedFileURL.path }
+
+        while !pending.isEmpty {
+            if isCancelled() { throw CancellationError() }
+            var wave: [(worktree: URL, scope: URL)] = []
+
+            while let root = pending.popLast() {
+                if isCancelled() { throw CancellationError() }
+                guard let repository = GitRepository.at(root),
+                      visitedRepositories.insert(repository.commonDirectory.path).inserted else { continue }
+                do {
+                    for worktree in try repository.registeredWorktrees() {
+                        if isCancelled() { throw CancellationError() }
+                        guard let scope = Self.worktreeScope(for: worktree, configuration: configuration),
+                              let linked = GitRepository.at(worktree),
+                              linked.commonDirectory.path == repository.commonDirectory.path else { continue }
+                        guard walkedWorktrees.insert(worktree.path).inserted else { continue }
+                        if explicitRootPaths.contains(where: { rootPath in
+                            PathSafety.contains(path: worktree.path, in: rootPath)
+                                && !Self.containsDependencyOrCacheComponent(worktree.path, relativeTo: rootPath)
+                        }) { continue } // Already covered by the complete explicit walk.
+                        wave.append((worktree, scope))
+                    }
+                } catch is CancellationError {
+                    throw CancellationError()
+                } catch {
+                    errorsSkipped += 1
                 }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                errorsSkipped += 1
+            }
+
+            if wave.isEmpty { break }
+
+            if wave.count == 1 {
+                let item = wave[0]
+                let ignoredSink = WalkSink(content: ContentInventoryBuilder(), progress: { _ in })
+                let discovery = try walkMarkers(
+                    in: item.worktree,
+                    scopeRoot: item.scope,
+                    sink: ignoredSink,
+                    classifiesContent: false,
+                    isCancelled: isCancelled
+                )
+                markers.formUnion(discovery.markers)
+                pending.append(contentsOf: discovery.repositoryRoots)
+                errorsSkipped += discovery.errorsSkipped
+            } else {
+                let results = UnsafeMutableBufferPointer<Result<ProjectDiscovery, Error>?>.allocate(capacity: wave.count)
+                results.initialize(repeating: nil)
+                defer {
+                    results.deinitialize()
+                    results.deallocate()
+                }
+                let locatorCopy = self
+                DispatchQueue.concurrentPerform(iterations: wave.count) { idx in
+                    if isCancelled() {
+                        results[idx] = .failure(CancellationError())
+                        return
+                    }
+                    let item = wave[idx]
+                    let ignoredSink = WalkSink(content: ContentInventoryBuilder(), progress: { _ in })
+                    do {
+                        let discovery = try locatorCopy.walkMarkers(
+                            in: item.worktree,
+                            scopeRoot: item.scope,
+                            sink: ignoredSink,
+                            classifiesContent: false,
+                            isCancelled: isCancelled
+                        )
+                        results[idx] = .success(discovery)
+                    } catch {
+                        results[idx] = .failure(error)
+                    }
+                }
+                for idx in wave.indices {
+                    guard let outcome = results[idx] else { continue }
+                    switch outcome {
+                    case let .success(discovery):
+                        markers.formUnion(discovery.markers)
+                        pending.append(contentsOf: discovery.repositoryRoots)
+                        errorsSkipped += discovery.errorsSkipped
+                    case let .failure(error):
+                        if error is CancellationError { throw CancellationError() }
+                        errorsSkipped += 1
+                    }
+                }
             }
         }
 
@@ -187,16 +346,94 @@ struct ProjectLocator: Sendable {
                 return $0.projectURL.path < $1.projectURL.path
             },
             errorsSkipped: errorsSkipped,
-            content: content.inventory
+            content: sink.finishInventory()
         )
     }
 
+    private func discoverAutomatic(
+        in automaticRoot: URL,
+        isCancelled: @escaping @Sendable () -> Bool
+    ) -> AutomaticDiscoveryResult {
+        var result = AutomaticDiscoveryResult()
+        let homePath = automaticRoot.standardizedFileURL.path
+
+        let derivedLock = NSLock()
+        var derivedMarkers = Set<ProjectMarker>()
+        var derivedError = false
+        var derivedCancelled = false
+        let derivedGroup = DispatchGroup()
+        let locatorCopy = self
+
+        derivedGroup.enter()
+        DispatchQueue.global(qos: .utility).async {
+            defer { derivedGroup.leave() }
+            do {
+                let found = try locatorCopy.xcodeDerivedDataMarkers(in: automaticRoot, isCancelled: isCancelled)
+                derivedLock.lock()
+                derivedMarkers = found
+                derivedLock.unlock()
+            } catch is CancellationError {
+                derivedLock.lock()
+                derivedCancelled = true
+                derivedLock.unlock()
+            } catch {
+                derivedLock.lock()
+                derivedError = true
+                derivedLock.unlock()
+            }
+        }
+
+        do {
+            let paths = try indexedPaths(automaticRoot)
+            for path in paths {
+                if isCancelled() {
+                    result.cancelled = true
+                    break
+                }
+                let name = Self.lastPathComponent(of: path)
+                let artifactKind = Self.spotlightFolderArtifactKind[name]
+                let isGitMarker = name == ".git" || name == "HEAD"
+                let checkPath = isGitMarker ? Self.parentPath(of: path) : path
+                guard !Self.isAutomaticallyExcluded(
+                    path: checkPath,
+                    homePath: homePath,
+                    allowingArtifactKind: artifactKind
+                ) else {
+                    continue
+                }
+                if isGitMarker {
+                    result.repositories.insert(URL(fileURLWithPath: checkPath))
+                } else {
+                    result.markers.formUnion(
+                        projectMarkers(for: URL(fileURLWithPath: path), scopeRoot: automaticRoot)
+                    )
+                }
+            }
+        } catch is CancellationError {
+            result.cancelled = true
+        } catch {
+            result.errorsSkipped += 1
+        }
+
+        derivedGroup.wait()
+        if derivedCancelled {
+            result.cancelled = true
+        } else if derivedError {
+            result.errorsSkipped += 1
+        } else {
+            result.markers.formUnion(derivedMarkers)
+        }
+        return result
+    }
+
     static func worktreeScope(for url: URL, configuration: ScanConfiguration) -> URL? {
-        if let root = configuration.explicitRoots.first(where: { PathSafety.contains(url, in: $0) }),
-           !containsDependencyOrCacheComponent(url, relativeTo: root) { return root }
-        if let home = configuration.automaticDiscoveryRoot,
-           url.standardizedFileURL.path != home.standardizedFileURL.path,
-           !isAutomaticallyExcluded(url, home: home) { return home }
+        let urlPath = url.standardizedFileURL.path
+        if let root = configuration.explicitRoots.first(where: { PathSafety.contains(path: urlPath, in: $0.standardizedFileURL.path) }),
+           !containsDependencyOrCacheComponent(urlPath, relativeTo: root.standardizedFileURL.path) { return root }
+        if let home = configuration.automaticDiscoveryRoot {
+            let homePath = home.standardizedFileURL.path
+            if urlPath != homePath, !isAutomaticallyExcluded(path: urlPath, homePath: homePath) { return home }
+        }
         return nil
     }
 
@@ -205,37 +442,111 @@ struct ProjectLocator: Sendable {
         home: URL,
         allowingArtifactKind: ArtifactKind? = nil
     ) -> Bool {
-        let homeComponents = home.standardizedFileURL.pathComponents
-        let components = url.standardizedFileURL.pathComponents
-        guard components.starts(with: homeComponents) else { return true }
+        isAutomaticallyExcluded(
+            path: url.standardizedFileURL.path,
+            homePath: home.standardizedFileURL.path,
+            allowingArtifactKind: allowingArtifactKind
+        )
+    }
 
-        let relative = Array(components.dropFirst(homeComponents.count))
-        if let first = relative.first, protectedHomeFolders.contains(first) {
-            return true
+    static func isAutomaticallyExcluded(
+        path: String,
+        homePath: String,
+        allowingArtifactKind: ArtifactKind? = nil
+    ) -> Bool {
+        let normalizedHome = homePath.count > 1 && homePath.hasSuffix("/") ? String(homePath.dropLast()) : homePath
+        let normalizedPath = path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
+
+        let relativeSlice: Substring
+        if normalizedHome == "/" {
+            guard normalizedPath.hasPrefix("/") else { return true }
+            relativeSlice = normalizedPath.dropFirst()
+        } else if normalizedPath == normalizedHome {
+            relativeSlice = ""
+        } else {
+            guard normalizedPath.count > normalizedHome.count,
+                  normalizedPath.hasPrefix(normalizedHome)
+            else { return true }
+            let boundary = normalizedPath.index(normalizedPath.startIndex, offsetBy: normalizedHome.count)
+            guard normalizedPath[boundary] == "/" else { return true }
+            relativeSlice = normalizedPath[normalizedPath.index(after: boundary)...]
+        }
+
+        if relativeSlice.isEmpty {
+            return allowingArtifactKind != nil
+        }
+
+        var isFirst = true
+        var lastComponent: Substring = ""
+        var prevExcluded = false
+        var cursor = relativeSlice.startIndex
+        while cursor < relativeSlice.endIndex {
+            let nextSlash = relativeSlice[cursor...].firstIndex(of: "/") ?? relativeSlice.endIndex
+            let component = relativeSlice[cursor..<nextSlash]
+            if !component.isEmpty {
+                if isFirst {
+                    isFirst = false
+                    if protectedHomeFolders.contains(String(component)) { return true }
+                }
+                if !lastComponent.isEmpty && excludedComponents.contains(String(lastComponent)) {
+                    prevExcluded = true
+                }
+                lastComponent = component
+            }
+            cursor = nextSlash < relativeSlice.endIndex ? relativeSlice.index(after: nextSlash) : relativeSlice.endIndex
         }
 
         if let allowingArtifactKind {
-            guard relative.last == allowingArtifactKind.folderName else { return true }
-            return relative.dropLast().contains { excludedComponents.contains($0) }
+            guard lastComponent == allowingArtifactKind.folderName else { return true }
+            return prevExcluded
         }
-
-        return relative.contains { excludedComponents.contains($0) }
+        return prevExcluded || (!lastComponent.isEmpty && excludedComponents.contains(String(lastComponent)))
     }
 
     private static func containsDependencyOrCacheComponent(
-        _ url: URL,
-        relativeTo root: URL,
+        _ path: String,
+        relativeTo rootPath: String,
         allowingArtifactKind: ArtifactKind? = nil
     ) -> Bool {
-        let rootCount = root.standardizedFileURL.pathComponents.count
-        let relative = Array(url.standardizedFileURL.pathComponents.dropFirst(rootCount))
+        let normalizedRoot = rootPath.count > 1 && rootPath.hasSuffix("/") ? String(rootPath.dropLast()) : rootPath
+        let normalizedPath = path.count > 1 && path.hasSuffix("/") ? String(path.dropLast()) : path
 
-        if let allowingArtifactKind {
-            guard relative.last == allowingArtifactKind.folderName else { return true }
-            return relative.dropLast().contains { excludedComponents.contains($0) }
+        let relativeSlice: Substring
+        if normalizedRoot == "/" {
+            relativeSlice = normalizedPath.hasPrefix("/") ? normalizedPath.dropFirst() : normalizedPath[...]
+        } else if normalizedPath == normalizedRoot {
+            relativeSlice = ""
+        } else if normalizedPath.count > normalizedRoot.count, normalizedPath.hasPrefix(normalizedRoot) {
+            let boundary = normalizedPath.index(normalizedPath.startIndex, offsetBy: normalizedRoot.count)
+            relativeSlice = normalizedPath[boundary] == "/" ? normalizedPath[normalizedPath.index(after: boundary)...] : normalizedPath[...]
+        } else {
+            relativeSlice = normalizedPath[...]
         }
 
-        return relative.contains { excludedComponents.contains($0) }
+        if relativeSlice.isEmpty {
+            return allowingArtifactKind != nil
+        }
+
+        var lastComponent: Substring = ""
+        var prevExcluded = false
+        var cursor = relativeSlice.startIndex
+        while cursor < relativeSlice.endIndex {
+            let nextSlash = relativeSlice[cursor...].firstIndex(of: "/") ?? relativeSlice.endIndex
+            let component = relativeSlice[cursor..<nextSlash]
+            if !component.isEmpty {
+                if !lastComponent.isEmpty && excludedComponents.contains(String(lastComponent)) {
+                    prevExcluded = true
+                }
+                lastComponent = component
+            }
+            cursor = nextSlash < relativeSlice.endIndex ? relativeSlice.index(after: nextSlash) : relativeSlice.endIndex
+        }
+
+        if let allowingArtifactKind {
+            guard lastComponent == allowingArtifactKind.folderName else { return true }
+            return prevExcluded
+        }
+        return prevExcluded || (!lastComponent.isEmpty && excludedComponents.contains(String(lastComponent)))
     }
 
     private static func spotlightPaths(in root: URL) throws -> [String] {
@@ -246,257 +557,537 @@ struct ProjectLocator: Sendable {
         }
     }
 
+    private struct WorkDir: Sendable {
+        let path: String
+        let name: String
+        let parentPath: String
+        let isSubdir: Bool
+        let parentMatchedTurboCache: Bool
+        let parentMatchedTerraformProviders: Bool
+    }
+
+    private final class WalkWorkQueue: @unchecked Sendable {
+        private let condition = NSCondition()
+        private var pending: [WorkDir]
+        private var activeWorkers = 0
+
+        init(initial: WorkDir) {
+            self.pending = [initial]
+        }
+
+        func pop(isCancelled: () -> Bool) -> WorkDir? {
+            condition.lock()
+            defer { condition.unlock() }
+            while pending.isEmpty && activeWorkers > 0 && !isCancelled() {
+                condition.wait(until: Date(timeIntervalSinceNow: 0.05))
+            }
+            if isCancelled() { return nil }
+            guard let next = pending.popLast() else { return nil }
+            activeWorkers += 1
+            return next
+        }
+
+        func complete(adding subdirs: [WorkDir]) {
+            condition.lock()
+            if !subdirs.isEmpty {
+                pending.append(contentsOf: subdirs)
+            }
+            activeWorkers -= 1
+            if !subdirs.isEmpty || (pending.isEmpty && activeWorkers == 0) {
+                condition.broadcast()
+            }
+            condition.unlock()
+        }
+
+        func wakeAll() {
+            condition.lock()
+            condition.broadcast()
+            condition.unlock()
+        }
+    }
+
+    private final class WalkSink: @unchecked Sendable {
+        private let lock = NSLock()
+        private var content: ContentInventoryBuilder
+        private let progress: @Sendable (ScanProgress) -> Void
+        private var totalVisited = 0
+        private var lastProgressUptime = -Double.infinity
+
+        init(content: ContentInventoryBuilder, progress: @escaping @Sendable (ScanProgress) -> Void) {
+            self.content = content
+            self.progress = progress
+        }
+
+        func addErrors(_ count: Int) {
+            guard count > 0 else { return }
+            lock.lock()
+            content.errorsSkipped += count
+            lock.unlock()
+        }
+
+        func flush(
+            items: [ContentItem],
+            visitedDelta: Int,
+            currentPath: String,
+            contentErrors: Int,
+            classifiesContent: Bool
+        ) {
+            var pendingProgress: ScanProgress?
+            lock.lock()
+            totalVisited += visitedDelta
+            content.errorsSkipped += contentErrors
+            if !items.isEmpty {
+                if let index = content.index {
+                    do {
+                        try index.appendBatch(items)
+                        for item in items {
+                            content.record(item)
+                        }
+                    } catch {
+                        for item in items {
+                            do {
+                                try index.append(item)
+                                content.record(item)
+                            } catch {
+                                content.errorsSkipped += 1
+                            }
+                        }
+                    }
+                } else {
+                    for item in items {
+                        content.record(item)
+                    }
+                }
+            }
+            if classifiesContent && content.totalCount > 0 {
+                let now = ProcessInfo.processInfo.systemUptime
+                if now - lastProgressUptime >= 0.25 {
+                    lastProgressUptime = now
+                    pendingProgress = ScanProgress(
+                        currentPath: currentPath,
+                        entriesVisited: totalVisited,
+                        artifactsFound: 0,
+                        bytesMeasured: content.totalAllocatedBytes,
+                        filesClassified: content.totalCount
+                    )
+                }
+            }
+            lock.unlock()
+            if let pendingProgress {
+                progress(pendingProgress)
+            }
+        }
+
+        func recordSingleContent(_ item: ContentItem) throws {
+            lock.lock()
+            defer { lock.unlock() }
+            try content.index?.append(item)
+            content.record(item)
+        }
+
+        func finishInventory() -> ContentInventory {
+            lock.lock()
+            defer { lock.unlock() }
+            return content.inventory
+        }
+    }
+
     private func walkMarkers(
-        in root: URL, scopeRoot: URL? = nil,
-        content: inout ContentInventoryBuilder, classifiesContent: Bool = true,
-        progress: @escaping @Sendable (ScanProgress) -> Void = { _ in }
+        in root: URL,
+        scopeRoot: URL? = nil,
+        sink: WalkSink,
+        classifiesContent: Bool = true,
+        isCancelled: @escaping @Sendable () -> Bool = { Task.isCancelled }
     ) throws -> ProjectDiscovery {
-        try Task.checkCancellation()
-        guard PathSafety.isDirectory(root) else { return ProjectDiscovery(markers: [], errorsSkipped: 1) }
-        let keys: [URLResourceKey] = [.isDirectoryKey, .isRegularFileKey, .isSymbolicLinkKey, .isPackageKey]
-            + (classifiesContent ? [.totalFileAllocatedSizeKey, .fileAllocatedSizeKey, .contentModificationDateKey] : [])
-        var markers = Set<ProjectMarker>()
-        var errorsSkipped = 0
-        var repositories: [URL] = [root]
-        if let repository = GitRepository.at(root), repository.directory.path == root.standardizedFileURL.path {
-            return ProjectDiscovery(markers: [], errorsSkipped: 0, repositoryRoots: [root])
+        if isCancelled() { throw CancellationError() }
+        let standardizedRoot = root.standardizedFileURL
+        guard PathSafety.isDirectory(standardizedRoot) else {
+            return ProjectDiscovery(markers: [], errorsSkipped: 1)
+        }
+        let standardizedScope = (scopeRoot ?? standardizedRoot).standardizedFileURL
+
+        if let repository = GitRepository.at(standardizedRoot),
+           repository.directory.path == standardizedRoot.path {
+            return ProjectDiscovery(markers: [], errorsSkipped: 0, repositoryRoots: [standardizedRoot])
         }
 
         if classifiesContent {
             do {
-                let values = try root.resourceValues(forKeys: Set(keys))
-                if values.isPackage == true || ContentKind.classify(root, isDirectory: true) != .other {
-                    try recordContent(root, values: values, content: &content)
+                let values = try standardizedRoot.resourceValues(
+                    forKeys: [.isDirectoryKey, .isPackageKey, .contentModificationDateKey]
+                )
+                if values.isPackage == true || ContentKind.classify(standardizedRoot, isDirectory: true) != .other {
+                    guard !PathSafety.hasSymbolicLink(atStandardizedPath: standardizedRoot.path) else {
+                        return ProjectDiscovery(markers: [], errorsSkipped: 0)
+                    }
+                    let measured = try FastFilesystem.measureDirectory(
+                        atPath: standardizedRoot.path,
+                        maxThreads: min(4, max(1, ProcessInfo.processInfo.activeProcessorCount)),
+                        cancelled: isCancelled
+                    )
+                    let item = ContentItem(
+                        path: standardizedRoot.path,
+                        kind: ContentKind.classify(standardizedRoot, isDirectory: true),
+                        allocatedBytes: measured.bytes,
+                        modifiedAt: values.contentModificationDate,
+                        isPackage: true,
+                        stamp: try FileStamp.capture(standardizedRoot)
+                    )
+                    try sink.recordSingleContent(item)
                     return ProjectDiscovery(markers: [], errorsSkipped: 0)
-                }
-            } catch is CancellationError { throw CancellationError() }
-            catch { return ProjectDiscovery(markers: [], errorsSkipped: 1) }
-        }
-
-        guard let enumerator = FileManager.default.enumerator(
-            at: root,
-            includingPropertiesForKeys: keys,
-            options: [.skipsPackageDescendants],
-            errorHandler: { _, _ in
-                errorsSkipped += 1
-                return true
-            }
-        ) else {
-            return ProjectDiscovery(markers: [], errorsSkipped: 1)
-        }
-
-        var visited = 0
-        var lastProgress = Date.distantPast
-        while let url = enumerator.nextObject() as? URL {
-            visited += 1
-            if visited % 256 == 0 {
-                try Task.checkCancellation()
-                if classifiesContent, Date().timeIntervalSince(lastProgress) >= 0.25 {
-                    lastProgress = Date()
-                    let inventory = content.inventory
-                    progress(ScanProgress(
-                        currentPath: url.path, entriesVisited: visited, artifactsFound: 0,
-                        bytesMeasured: inventory.allocatedBytes, filesClassified: inventory.count
-                    ))
-                }
-            }
-
-            do {
-                let values = try url.resourceValues(forKeys: Set(keys))
-                if values.isSymbolicLink == true {
-                    if values.isDirectory == true {
-                        enumerator.skipDescendants()
-                    }
-                    continue
-                }
-
-                if values.isDirectory == true {
-                    let parent = url.deletingLastPathComponent()
-                    let generated = ArtifactKind.allCases.filter {
-                        !$0.isKnownContainerArtifact && $0.folderName == url.lastPathComponent
-                            && ArtifactRules.matches($0, project: parent)
-                    }
-                    if !generated.isEmpty {
-                        for kind in generated {
-                            markers.insert(ProjectMarker(projectURL: parent.standardizedFileURL, kind: kind, scopeRoot: scopeRoot ?? root))
-                        }
-                        enumerator.skipDescendants()
-                        continue
-                    }
-                    if url.lastPathComponent == ".turbo", ArtifactRules.matches(.turboCache, project: parent) {
-                        // Only cache is an artifact; other Turbo metadata remains untouched.
-                        markers.insert(ProjectMarker(projectURL: parent.standardizedFileURL, kind: .turboCache, scopeRoot: scopeRoot ?? root))
-                    }
-                    if url.lastPathComponent == "cache", parent.lastPathComponent == ".turbo",
-                       ArtifactRules.matches(.turboCache, project: parent.deletingLastPathComponent()) {
-                        enumerator.skipDescendants()
-                        continue
-                    }
-                    if url.lastPathComponent == "providers", parent.lastPathComponent == ".terraform",
-                       ArtifactRules.matches(.terraformProviders, project: parent.deletingLastPathComponent()) {
-                        markers.insert(ProjectMarker(projectURL: parent.deletingLastPathComponent().standardizedFileURL, kind: .terraformProviders, scopeRoot: scopeRoot ?? root))
-                        enumerator.skipDescendants()
-                        continue
-                    }
-                }
-
-                if values.isDirectory == true,
-                   Self.excludedComponents.contains(url.lastPathComponent) {
-                    if url.lastPathComponent == ".git" { repositories.append(url.deletingLastPathComponent()) }
-                    enumerator.skipDescendants()
-                    continue
-                }
-
-                if values.isDirectory == true,
-                   FileManager.default.fileExists(atPath: url.appendingPathComponent("HEAD").path),
-                   let repository = GitRepository.at(url), repository.directory.path == url.standardizedFileURL.path {
-                    repositories.append(url)
-                    enumerator.skipDescendants()
-                    continue
-                }
-
-                if classifiesContent,
-                   values.isRegularFile == true || values.isPackage == true
-                    || (values.isDirectory == true && ContentKind.classify(url, isDirectory: true) != .other) {
-                    if values.isDirectory == true { enumerator.skipDescendants() }
-                    if url.lastPathComponent != ".git" {
-                        do { try recordContent(url, values: values, content: &content) }
-                        catch is CancellationError { throw CancellationError() }
-                        catch { content.errorsSkipped += 1 }
-                    }
-                }
-
-                if values.isRegularFile == true {
-                    if url.lastPathComponent == ".git" || url.lastPathComponent == "HEAD" {
-                        repositories.append(url.deletingLastPathComponent())
-                    }
-                    markers.formUnion(projectMarkers(for: url, scopeRoot: scopeRoot ?? root))
                 }
             } catch is CancellationError {
                 throw CancellationError()
             } catch {
-                errorsSkipped += 1
+                return ProjectDiscovery(markers: [], errorsSkipped: 1)
             }
+        }
+
+        let rootPath = standardizedRoot.path
+        let queue = WalkWorkQueue(
+            initial: WorkDir(
+                path: rootPath,
+                name: standardizedRoot.lastPathComponent,
+                parentPath: Self.parentPath(of: rootPath),
+                isSubdir: false,
+                parentMatchedTurboCache: false,
+                parentMatchedTerraformProviders: false
+            )
+        )
+
+        let workerCount = min(8, max(2, ProcessInfo.processInfo.activeProcessorCount))
+        let mergeLock = NSLock()
+        var allMarkers = Set<ProjectMarker>()
+        var allRepositories: [URL] = [standardizedRoot]
+        var totalErrors = 0
+        var wasCancelled = false
+
+        DispatchQueue.concurrentPerform(iterations: workerCount) { _ in
+            var localMarkers = Set<ProjectMarker>()
+            var localRepositories: [URL] = []
+            var localItems: [ContentItem] = []
+            localItems.reserveCapacity(256)
+            var localVisited = 0
+            var localErrors = 0
+            var localContentErrors = 0
+            var lastPath = rootPath
+
+            func flushItemsIfNeeded(force: Bool) {
+                if !force && localItems.count < 256 && localVisited < 512 { return }
+                if localItems.isEmpty && localVisited == 0 && localContentErrors == 0 { return }
+                sink.flush(
+                    items: localItems,
+                    visitedDelta: localVisited,
+                    currentPath: lastPath,
+                    contentErrors: localContentErrors,
+                    classifiesContent: classifiesContent
+                )
+                localItems.removeAll(keepingCapacity: true)
+                localVisited = 0
+                localContentErrors = 0
+            }
+
+            while let work = queue.pop(isCancelled: isCancelled) {
+                if isCancelled() {
+                    queue.complete(adding: [])
+                    queue.wakeAll()
+                    break
+                }
+
+                let listing: FastDirectoryListing
+                do {
+                    listing = try FastFilesystem.listDirectory(atPath: work.path)
+                } catch {
+                    localErrors += 1
+                    queue.complete(adding: [])
+                    continue
+                }
+                localErrors += listing.errors
+                lastPath = work.path
+
+                // Pass 1: inspect regular files & bare-git indicator in memory (zero extra syscalls).
+                var hasHeadFile = false
+                var hasObjectsDir = false
+                var hasTerraformLock = false
+                var hasTfOrTofu = false
+                var matchedKinds = Set<ArtifactKind>()
+                var hasGitFileOrHead = false
+
+                for entry in listing.entries {
+                    if entry.kind == .regularFile {
+                        let name = entry.name
+                        if name == "HEAD" {
+                            hasHeadFile = true
+                            hasGitFileOrHead = true
+                        } else if name == ".git" {
+                            hasGitFileOrHead = true
+                        } else if name == ".terraform.lock.hcl" {
+                            hasTerraformLock = true
+                        }
+                        if name.hasSuffix(".tf") || name.hasSuffix(".tofu") {
+                            hasTfOrTofu = true
+                        }
+                        if let kinds = Self.markerFileArtifactKinds[name] {
+                            for kind in kinds where kind != .terraformProviders {
+                                matchedKinds.insert(kind)
+                            }
+                        }
+                    } else if entry.kind == .directory && entry.name == "objects" {
+                        hasObjectsDir = true
+                    }
+                }
+
+                if hasTerraformLock && hasTfOrTofu {
+                    matchedKinds.insert(.terraformProviders)
+                }
+
+                if work.isSubdir && hasHeadFile && hasObjectsDir {
+                    let dirURL = URL(fileURLWithPath: work.path)
+                    if let repository = GitRepository.at(dirURL), repository.directory.path == work.path {
+                        localRepositories.append(dirURL)
+                        queue.complete(adding: [])
+                        continue
+                    }
+                }
+
+                let dirURL = URL(fileURLWithPath: work.path)
+                if hasGitFileOrHead {
+                    localRepositories.append(dirURL)
+                }
+                if !matchedKinds.isEmpty {
+                    for kind in matchedKinds {
+                        localMarkers.insert(
+                            ProjectMarker(projectURL: dirURL, kind: kind, scopeRoot: standardizedScope)
+                        )
+                    }
+                }
+
+                // Pass 2: classify files, measure packages, prune artifacts, enqueue subdirectories.
+                var nextSubdirs: [WorkDir] = []
+                let pathPrefix = work.path == "/" ? "/" : work.path + "/"
+
+                for entry in listing.entries {
+                    localVisited += 1
+                    if localVisited & 255 == 0 && isCancelled() {
+                        break
+                    }
+
+                    switch entry.kind {
+                    case .symbolicLink, .other:
+                        continue
+
+                    case .directory:
+                        let name = entry.name
+                        let childPath = pathPrefix + name
+
+                        if let folderKinds = Self.singleFolderArtifactKinds[name] {
+                            var matchedAny = false
+                            for kind in folderKinds where matchedKinds.contains(kind) {
+                                matchedAny = true
+                                localMarkers.insert(
+                                    ProjectMarker(projectURL: dirURL, kind: kind, scopeRoot: standardizedScope)
+                                )
+                            }
+                            if matchedAny {
+                                continue
+                            }
+                        }
+
+                        let childMatchedTurbo = (name == ".turbo" && matchedKinds.contains(.turboCache))
+                        if childMatchedTurbo {
+                            localMarkers.insert(
+                                ProjectMarker(projectURL: dirURL, kind: .turboCache, scopeRoot: standardizedScope)
+                            )
+                        }
+
+                        if name == "cache" && work.name == ".turbo" && work.parentMatchedTurboCache {
+                            continue
+                        }
+
+                        if name == "providers" && work.name == ".terraform" && work.parentMatchedTerraformProviders {
+                            localMarkers.insert(
+                                ProjectMarker(
+                                    projectURL: URL(fileURLWithPath: work.parentPath),
+                                    kind: .terraformProviders,
+                                    scopeRoot: standardizedScope
+                                )
+                            )
+                            continue
+                        }
+
+                        if Self.excludedComponents.contains(name) {
+                            if name == ".git" {
+                                localRepositories.append(dirURL)
+                            }
+                            continue
+                        }
+
+                        if classifiesContent {
+                            let dirKind = ContentKind.classify(path: childPath, name: name, isDirectory: true)
+                            let isPackage = dirKind != .other
+                                || ContentKind.isPackageDirectory(name: name, hasBundleBit: entry.hasBundleBit)
+                            if isPackage {
+                                if name != ".git" {
+                                    do {
+                                        let measured = try FastFilesystem.measureDirectory(
+                                            atPath: childPath,
+                                            maxThreads: 1,
+                                            cancelled: isCancelled
+                                        )
+                                        let stamp = try FileStamp.capture(URL(fileURLWithPath: childPath))
+                                        let modifiedAt = Date(
+                                            timeIntervalSince1970: Double(entry.modifiedSeconds)
+                                                + Double(entry.modifiedNanos) / 1_000_000_000.0
+                                        )
+                                        localItems.append(
+                                            ContentItem(
+                                                path: childPath,
+                                                kind: dirKind,
+                                                allocatedBytes: measured.bytes,
+                                                modifiedAt: modifiedAt,
+                                                isPackage: true,
+                                                stamp: stamp
+                                            )
+                                        )
+                                        lastPath = childPath
+                                    } catch is CancellationError {
+                                        break
+                                    } catch {
+                                        localContentErrors += 1
+                                    }
+                                }
+                                continue
+                            }
+                        }
+
+                        let childMatchedTerraform = (name == ".terraform" && matchedKinds.contains(.terraformProviders))
+                        nextSubdirs.append(
+                            WorkDir(
+                                path: childPath,
+                                name: name,
+                                parentPath: work.path,
+                                isSubdir: true,
+                                parentMatchedTurboCache: childMatchedTurbo,
+                                parentMatchedTerraformProviders: childMatchedTerraform
+                            )
+                        )
+
+                    case .regularFile:
+                        if classifiesContent && entry.name != ".git" {
+                            let childPath = pathPrefix + entry.name
+                            let kind = ContentKind.classify(path: childPath, name: entry.name, isDirectory: false)
+                            let modifiedAt = Date(
+                                timeIntervalSince1970: Double(entry.modifiedSeconds)
+                                    + Double(entry.modifiedNanos) / 1_000_000_000.0
+                            )
+                            let stamp = FileStamp(
+                                device: entry.device,
+                                inode: entry.inode,
+                                size: entry.size,
+                                modifiedSeconds: entry.modifiedSeconds,
+                                modifiedNanos: entry.modifiedNanos,
+                                changedSeconds: entry.changedSeconds,
+                                changedNanos: entry.changedNanos
+                            )
+                            localItems.append(
+                                ContentItem(
+                                    path: childPath,
+                                    kind: kind,
+                                    allocatedBytes: max(0, entry.allocatedBytes),
+                                    modifiedAt: modifiedAt,
+                                    isPackage: false,
+                                    stamp: stamp
+                                )
+                            )
+                            lastPath = childPath
+                        }
+                    }
+                }
+
+                if isCancelled() {
+                    queue.complete(adding: [])
+                    queue.wakeAll()
+                    break
+                }
+
+                queue.complete(adding: nextSubdirs)
+                flushItemsIfNeeded(force: false)
+            }
+
+            flushItemsIfNeeded(force: true)
+
+            mergeLock.lock()
+            if isCancelled() { wasCancelled = true }
+            allMarkers.formUnion(localMarkers)
+            allRepositories.append(contentsOf: localRepositories)
+            totalErrors += localErrors
+            mergeLock.unlock()
+        }
+
+        if wasCancelled || isCancelled() {
+            throw CancellationError()
         }
 
         return ProjectDiscovery(
-            markers: Array(markers),
-            errorsSkipped: errorsSkipped,
-            repositoryRoots: repositories
+            markers: Array(allMarkers),
+            errorsSkipped: totalErrors,
+            repositoryRoots: allRepositories
         )
-    }
-
-    private func recordContent(
-        _ url: URL, values: URLResourceValues, content: inout ContentInventoryBuilder
-    ) throws {
-        try Task.checkCancellation()
-        let isDirectory = values.isDirectory == true
-        let bytes: Int64
-        if isDirectory {
-            guard !PathSafety.hasSymbolicLink(in: url) else { return }
-            bytes = try ArtifactScanner.measureDirectory(url).bytes
-        } else {
-            guard let size = values.totalFileAllocatedSize ?? values.fileAllocatedSize, size >= 0 else {
-                throw CocoaError(.fileReadUnknown)
-            }
-            bytes = Int64(size)
-        }
-        let item = ContentItem(
-            path: url.standardizedFileURL.path,
-            kind: ContentKind.classify(url, isDirectory: isDirectory),
-            allocatedBytes: bytes,
-            modifiedAt: values.contentModificationDate,
-            isPackage: isDirectory,
-            stamp: try FileStamp.capture(url)
-        )
-        try content.index?.append(item)
-        content.record(item)
     }
 
     private func projectMarkers(for url: URL, scopeRoot: URL) -> Set<ProjectMarker> {
         let name = url.lastPathComponent
-        let candidates = ArtifactKind.allCases.filter {
-            !$0.isKnownContainerArtifact && ($0.markerNames.contains(name) || $0.folderName == name)
-        }
-        guard !candidates.isEmpty, PathSafety.contains(url, in: scopeRoot),
-              !PathSafety.hasSymbolicLink(in: url) else { return [] }
+        guard let candidates = Self.markerOrFolderArtifactKinds[name],
+              !candidates.isEmpty,
+              PathSafety.contains(url, in: scopeRoot),
+              !PathSafety.hasSymbolicLink(in: url)
+        else { return [] }
+        let root = url.deletingLastPathComponent().standardizedFileURL
+        let scope = scopeRoot.standardizedFileURL
         var result = Set<ProjectMarker>()
         for kind in candidates {
-            let root = url.deletingLastPathComponent().standardizedFileURL
             guard ArtifactRules.matches(kind, project: root) else { continue }
-            result.insert(ProjectMarker(projectURL: root, kind: kind, scopeRoot: scopeRoot.standardizedFileURL))
+            result.insert(ProjectMarker(projectURL: root, kind: kind, scopeRoot: scope))
         }
         return result
     }
 
-    private static func artifactKind(for url: URL) -> ArtifactKind? {
-        ArtifactKind.allCases.first {
-            !$0.isKnownContainerArtifact && $0.folderName == url.lastPathComponent
-        }
-    }
-
-    private static func isDirectoryAndNotSymbolicLink(at url: URL) -> Bool {
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: url.path, isDirectory: &isDirectory),
-              isDirectory.boolValue,
-              let values = try? url.resourceValues(forKeys: [.isSymbolicLinkKey])
-        else {
-            return false
-        }
-        return values.isSymbolicLink != true
-    }
-
-    private static func isRegularFileAndNotSymbolicLink(at url: URL) -> Bool {
-        guard let values = try? url.resourceValues(
-            forKeys: [.isRegularFileKey, .isSymbolicLinkKey]
-        ) else {
-            return false
-        }
-        return values.isRegularFile == true && values.isSymbolicLink != true
-    }
-
-    private func xcodeDerivedDataMarkers(in home: URL) throws -> Set<ProjectMarker> {
-        let root = Self.xcodeDerivedDataRoot(in: home)
-        var isDirectory: ObjCBool = false
-        guard FileManager.default.fileExists(atPath: root.path, isDirectory: &isDirectory),
-              isDirectory.boolValue
-        else {
+    private func xcodeDerivedDataMarkers(
+        in home: URL,
+        isCancelled: @escaping @Sendable () -> Bool = { Task.isCancelled }
+    ) throws -> Set<ProjectMarker> {
+        let root = Self.xcodeDerivedDataRoot(in: home).standardizedFileURL
+        guard PathSafety.isDirectory(root) else {
             return []
         }
 
-        let rootValues = try root.resourceValues(
-            forKeys: [.isDirectoryKey, .isSymbolicLinkKey]
-        )
-        guard !PathSafety.hasSymbolicLink(in: root), rootValues.isDirectory == true,
-              rootValues.isSymbolicLink != true
-        else {
-            return []
-        }
-
-        let keys: Set<URLResourceKey> = [.isDirectoryKey, .isSymbolicLinkKey]
+        let listing = try FastFilesystem.listDirectory(atPath: root.path)
+        let scope = home.standardizedFileURL
+        let prefix = root.path == "/" ? "/" : root.path + "/"
         var markers = Set<ProjectMarker>()
-        for child in try FileManager.default.contentsOfDirectory(
-            at: root,
-            includingPropertiesForKeys: Array(keys),
-            options: [.skipsHiddenFiles]
-        ) {
-            try Task.checkCancellation()
-            let values = try child.resourceValues(forKeys: keys)
-            guard values.isDirectory == true,
-                  values.isSymbolicLink != true
-            else {
-                continue
-            }
-
+        for entry in listing.entries {
+            if isCancelled() { throw CancellationError() }
+            guard !entry.name.hasPrefix("."), entry.kind == .directory else { continue }
             markers.insert(
                 ProjectMarker(
                     projectURL: root,
                     kind: .xcodeDerivedData,
-                    scopeRoot: home.standardizedFileURL,
-                    artifactURL: child.standardizedFileURL
+                    scopeRoot: scope,
+                    artifactURL: URL(fileURLWithPath: prefix + entry.name)
                 )
             )
         }
         return markers
+    }
+
+    private static func lastPathComponent(of path: String) -> String {
+        guard let slash = path.lastIndex(of: "/") else { return path }
+        let after = path.index(after: slash)
+        return after < path.endIndex ? String(path[after...]) : ""
+    }
+
+    private static func parentPath(of path: String) -> String {
+        guard let slash = path.lastIndex(of: "/"), slash > path.startIndex else { return "/" }
+        return String(path[..<slash])
     }
 }

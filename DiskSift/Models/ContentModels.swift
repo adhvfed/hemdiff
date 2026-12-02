@@ -52,67 +52,165 @@ enum ContentKind: String, Codable, CaseIterable, Identifiable, Sendable {
 
     /// Use explicit formats first, then the system type registry. Never read file contents.
     static func classify(_ url: URL, isDirectory: Bool = false) -> ContentKind {
-        let ext = url.pathExtension.lowercased()
+        classify(path: url.path, name: url.lastPathComponent, isDirectory: isDirectory)
+    }
+
+    static func classify(path: String, name rawName: String, isDirectory: Bool = false) -> ContentKind {
+        let ext = Self.fileExtensionLowercased(of: rawName)
         if isDirectory {
-            switch ext {
-            case "app": return .applications
-            case "mlmodelc", "mlpackage": return .models
-            case "vmwarevm", "pvm", "utm": return .virtualMachines
-            case "photoslibrary", "photolibrary": return .images
-            case "sparsebundle": return .diskImages
-            case "pages", "numbers", "key": return .documents
-            default: return .other
-            }
+            return directoryExtensionMap[ext] ?? .other
         }
-        let name = url.lastPathComponent.lowercased()
-        let parts = name.split(separator: ".")
+        let name = rawName.lowercased()
         // Strong filename conventions, without opening files or traversing repositories.
+        if let exact = exactNameMap[name] { return exact }
         if name.hasPrefix("terraform-provider-") || name.hasPrefix("tofu-provider-") { return .binaries }
-        if name.contains(".so.") && name.split(separator: ".").last.map({ Int($0) != nil }) == true { return .binaries }
-        if name.hasPrefix(".env.") || name.hasPrefix("dockerfile.") || name.hasPrefix(".git") && [".gitignore", ".gitattributes", ".gitmodules", ".gitconfig"].contains(name) { return .sourceCode }
-        if ["cmakelists.txt", "makefile", "gnumakefile", "dockerfile", "containerfile", "gemfile", "rakefile", "justfile", "procfile", "brewfile", ".npmrc", ".yarnrc", ".editorconfig", ".env", ".bashrc", ".zshrc"].contains(name) { return .sourceCode }
-        if ["license", "licence", "readme", "notice", "authors", "changelog", "copying"].contains(name) { return .documents }
-        if ["pytorch_model.bin", "adapter_model.bin", "diffusion_pytorch_model.bin"].contains(name) { return .models }
+        if name.hasPrefix(".env.") || name.hasPrefix("dockerfile.") { return .sourceCode }
+        if name.contains(".so."), let last = name.split(separator: ".").last, Int(last) != nil { return .binaries }
         if name.hasSuffix(".sqlite-wal") || name.hasSuffix(".sqlite-shm") || name.hasSuffix(".db-wal") || name.hasSuffix(".db-shm") { return .databases }
-        if let logIndex = parts.lastIndex(of: "log"), logIndex + 1 < parts.count {
-            let suffix = parts[(logIndex + 1)...]
-            if suffix.allSatisfy({ ["gz", "zst", "bz2", "xz"].contains(String($0)) || $0.allSatisfy({ $0.isNumber || $0 == "-" }) }) { return .logs }
+        if name.contains("log") {
+            let parts = name.split(separator: ".")
+            if let logIndex = parts.lastIndex(of: "log"), logIndex + 1 < parts.count {
+                let suffix = parts[(logIndex + 1)...]
+                if suffix.allSatisfy({ compressedExtensions.contains(String($0)) || $0.allSatisfy({ $0.isNumber || $0 == "-" }) }) { return .logs }
+            }
+            if parts.contains("log") && (ext == "log" || Int(ext) != nil || compressedExtensions.contains(ext)) { return .logs }
         }
-        if parts.contains("log") && (ext == "log" || Int(ext) != nil || ["gz", "zst", "bz2", "xz"].contains(ext)) { return .logs }
-        switch ext {
-        case "bin", "dat", "pt", "pth", "ckpt": return .other
-        case "dylib", "so", "dll", "exe", "a", "o", "obj", "lib", "wasm", "class", "jar", "war", "node", "pyc", "pyo": return .binaries
-        case "ttf", "otf", "woff", "woff2", "ttc": return .fonts
-        case "npy", "npz", "feather", "avro", "orc", "rdb", "mdb", "duckdb", "ndjson": return .databases
-        case "ipynb", "vue", "svelte", "astro", "mjs", "cjs", "cts", "map", "less", "sass", "styl", "mdx", "lua", "pl", "pm", "ex", "exs", "erl", "hrl", "hs", "lhs", "clj", "cljs", "scala", "sc", "dart", "zig", "cmake", "gradle", "tf", "tfvars", "proto", "graphql", "gql", "conf", "cfg", "properties", "plist", "nix", "bazel", "bzl", "sln", "csproj", "cs", "fs", "fsx", "ps1", "bat", "cmd": return .sourceCode
-        case "gguf", "ggml", "safetensors", "onnx", "mlmodel", "mlmodelc": return .models
-        case "vmdk", "vdi", "vhd", "vhdx", "qcow", "qcow2": return .virtualMachines
-        case "dmg", "iso", "img", "sparseimage", "pkg", "mpkg": return .diskImages
-        case "zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst", "tgz", "tbz2": return .archives
-        case "sqlite", "sqlite3", "db", "db3", "parquet", "arrow", "h5", "hdf5", "csv", "tsv": return .databases
-        case "rs", "swift", "py", "js", "jsx", "ts", "tsx", "c", "h", "cpp", "hpp", "go", "java", "kt", "rb", "sh", "zsh", "fish", "sql", "html", "css", "scss", "json", "jsonl", "yaml", "yml", "toml", "xml", "ini", "lock": return .sourceCode
-        case "mp4", "mkv", "mov", "avi", "webm", "m4v", "mts": return .video
-        case "mp3", "wav", "flac", "aac", "m4a", "ogg", "aiff", "opus": return .audio
-        case "jpg", "jpeg", "png", "heic", "gif", "tiff", "webp", "svg", "raw", "dng", "psd": return .images
-        case "pdf", "txt", "md", "rtf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pages", "numbers", "key", "epub": return .documents
-        default: break
+        if !ext.isEmpty, let mapped = extensionMap[ext] {
+            return mapped
         }
-        if ["makefile", "dockerfile", "gemfile", ".gitignore", ".env"].contains(url.lastPathComponent.lowercased()) {
-            return .sourceCode
+        if path.range(of: "/.metadata/.plugins/org.eclipse.", options: .caseInsensitive) != nil
+            || path.range(of: "/.cache/clangd/index/", options: .caseInsensitive) != nil
+            || path.range(of: "/index.noindex/", options: .caseInsensitive) != nil
+            || path.range(of: "/.swiftpm/security/", options: .caseInsensitive) != nil {
+            return .developerData
         }
-        let path = url.path.lowercased()
-        if path.contains("/.metadata/.plugins/org.eclipse.")
-            || path.contains("/.cache/clangd/index/")
-            || path.contains("/index.noindex/")
-            || path.contains("/.swiftpm/security/") { return .developerData }
-        guard let type = UTType(filenameExtension: ext) else { return .other }
-        if type.conforms(to: .movie) { return .video }
-        if type.conforms(to: .audio) { return .audio }
-        if type.conforms(to: .image) { return .images }
-        if type.conforms(to: .archive) { return .archives }
-        if type.conforms(to: .sourceCode) { return .sourceCode }
-        if type.conforms(to: .text) || type.conforms(to: .pdf) { return .documents }
-        return .other
+        guard !ext.isEmpty else { return .other }
+        return UTTypeClassificationCache.shared.classify(extension: ext)
+    }
+
+    static func classifyDirectoryExtension(_ ext: String) -> ContentKind {
+        directoryExtensionMap[ext.lowercased()] ?? .other
+    }
+
+    static func fileExtensionLowercased(of name: String) -> String {
+        guard let dot = name.lastIndex(of: "."), dot > name.startIndex else { return "" }
+        let after = name.index(after: dot)
+        guard after < name.endIndex else { return "" }
+        return name[after...].lowercased()
+    }
+
+    private static let compressedExtensions: Set<String> = ["gz", "zst", "bz2", "xz"]
+
+    private static let directoryExtensionMap: [String: ContentKind] = [
+        "app": .applications,
+        "mlmodelc": .models, "mlpackage": .models,
+        "vmwarevm": .virtualMachines, "pvm": .virtualMachines, "utm": .virtualMachines,
+        "photoslibrary": .images, "photolibrary": .images,
+        "sparsebundle": .diskImages,
+        "pages": .documents, "numbers": .documents, "key": .documents,
+    ]
+
+    private static let exactNameMap: [String: ContentKind] = [
+        "cmakelists.txt": .sourceCode, "makefile": .sourceCode, "gnumakefile": .sourceCode,
+        "dockerfile": .sourceCode, "containerfile": .sourceCode, "gemfile": .sourceCode,
+        "rakefile": .sourceCode, "justfile": .sourceCode, "procfile": .sourceCode,
+        "brewfile": .sourceCode, ".npmrc": .sourceCode, ".yarnrc": .sourceCode,
+        ".editorconfig": .sourceCode, ".env": .sourceCode, ".bashrc": .sourceCode,
+        ".zshrc": .sourceCode, ".gitignore": .sourceCode, ".gitattributes": .sourceCode,
+        ".gitmodules": .sourceCode, ".gitconfig": .sourceCode,
+        "license": .documents, "licence": .documents, "readme": .documents,
+        "notice": .documents, "authors": .documents, "changelog": .documents, "copying": .documents,
+        "pytorch_model.bin": .models, "adapter_model.bin": .models, "diffusion_pytorch_model.bin": .models,
+    ]
+
+    private static let extensionMap: [String: ContentKind] = {
+        var map: [String: ContentKind] = [:]
+        func register(_ kind: ContentKind, _ exts: [String]) {
+            for e in exts { map[e] = kind }
+        }
+        register(.other, ["bin", "dat", "pt", "pth", "ckpt"])
+        register(.binaries, ["dylib", "so", "dll", "exe", "a", "o", "obj", "lib", "wasm", "class", "jar", "war", "node", "pyc", "pyo"])
+        register(.fonts, ["ttf", "otf", "woff", "woff2", "ttc"])
+        register(.databases, ["npy", "npz", "feather", "avro", "orc", "rdb", "mdb", "duckdb", "ndjson",
+                              "sqlite", "sqlite3", "db", "db3", "parquet", "arrow", "h5", "hdf5", "csv", "tsv"])
+        register(.sourceCode, ["ipynb", "vue", "svelte", "astro", "mjs", "cjs", "cts", "map", "less", "sass", "styl",
+                               "mdx", "lua", "pl", "pm", "ex", "exs", "erl", "hrl", "hs", "lhs", "clj", "cljs",
+                               "scala", "sc", "dart", "zig", "cmake", "gradle", "tf", "tfvars", "proto", "graphql",
+                               "gql", "conf", "cfg", "properties", "plist", "nix", "bazel", "bzl", "sln", "csproj",
+                               "cs", "fs", "fsx", "ps1", "bat", "cmd",
+                               "rs", "swift", "py", "js", "jsx", "ts", "tsx", "c", "h", "cpp", "hpp", "go", "java",
+                               "kt", "rb", "sh", "zsh", "fish", "sql", "html", "css", "scss", "json", "jsonl",
+                               "yaml", "yml", "toml", "xml", "ini", "lock"])
+        register(.models, ["gguf", "ggml", "safetensors", "onnx", "mlmodel", "mlmodelc"])
+        register(.virtualMachines, ["vmdk", "vdi", "vhd", "vhdx", "qcow", "qcow2"])
+        register(.diskImages, ["dmg", "iso", "img", "sparseimage", "pkg", "mpkg"])
+        register(.archives, ["zip", "7z", "rar", "tar", "gz", "bz2", "xz", "zst", "tgz", "tbz2"])
+        register(.video, ["mp4", "mkv", "mov", "avi", "webm", "m4v", "mts"])
+        register(.audio, ["mp3", "wav", "flac", "aac", "m4a", "ogg", "aiff", "opus"])
+        register(.images, ["jpg", "jpeg", "png", "heic", "gif", "tiff", "webp", "svg", "raw", "dng", "psd"])
+        register(.documents, ["pdf", "txt", "md", "rtf", "doc", "docx", "xls", "xlsx", "ppt", "pptx", "pages", "numbers", "key", "epub"])
+        return map
+    }()
+}
+
+private final class UTTypeClassificationCache: @unchecked Sendable {
+    static let shared = UTTypeClassificationCache()
+    private let lock = NSLock()
+    private var cache: [String: ContentKind] = [:]
+    private var packageCache: [String: Bool] = [:]
+
+    func classify(extension ext: String) -> ContentKind {
+        lock.lock()
+        if let cached = cache[ext] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let resolved: ContentKind
+        if let type = UTType(filenameExtension: ext) {
+            if type.conforms(to: .movie) { resolved = .video }
+            else if type.conforms(to: .audio) { resolved = .audio }
+            else if type.conforms(to: .image) { resolved = .images }
+            else if type.conforms(to: .archive) { resolved = .archives }
+            else if type.conforms(to: .sourceCode) { resolved = .sourceCode }
+            else if type.conforms(to: .text) || type.conforms(to: .pdf) { resolved = .documents }
+            else { resolved = .other }
+        } else {
+            resolved = .other
+        }
+
+        lock.lock()
+        cache[ext] = resolved
+        lock.unlock()
+        return resolved
+    }
+
+    func isPackage(extension ext: String) -> Bool {
+        lock.lock()
+        if let cached = packageCache[ext] {
+            lock.unlock()
+            return cached
+        }
+        lock.unlock()
+
+        let resolved = UTType(filenameExtension: ext)?.conforms(to: .package) ?? false
+
+        lock.lock()
+        packageCache[ext] = resolved
+        lock.unlock()
+        return resolved
+    }
+}
+
+extension ContentKind {
+    /// Fast macOS package check without per-directory LaunchServices IPC.
+    static func isPackageDirectory(name: String, hasBundleBit: Bool) -> Bool {
+        if hasBundleBit { return true }
+        let ext = fileExtensionLowercased(of: name)
+        guard !ext.isEmpty else { return false }
+        if classifyDirectoryExtension(ext) != .other { return true }
+        return UTTypeClassificationCache.shared.isPackage(extension: ext)
     }
 }
 
@@ -166,9 +264,13 @@ struct ContentInventoryBuilder {
     var index: ContentIndex? = nil
     init(index: ContentIndex? = nil) { self.index = index }
     private var summaries: [ContentKind: ContentSummary] = [:]
+    private(set) var totalCount = 0
+    private(set) var totalAllocatedBytes: Int64 = 0
     var errorsSkipped = 0
 
     mutating func record(_ item: ContentItem) {
+        totalCount += 1
+        totalAllocatedBytes += item.allocatedBytes
         var summary = summaries[item.kind] ?? ContentSummary(kind: item.kind)
         summary.count += 1
         summary.allocatedBytes += item.allocatedBytes

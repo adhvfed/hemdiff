@@ -198,6 +198,90 @@ struct ArtifactFilesystem {
     return ArtifactStamp(
       project: try project.stat(), nodes: nodes, markers: markers, markerDigests: digests)
   }
+
+  /// Streaming read-only inventory inspection: enforces the same mount, depth, special-file,
+  /// symlink, nested-VCS, and marker-evidence rules as `snapshot`, without retaining every
+  /// descendant `NodeStamp` in RAM.
+  static func inspectInventory(
+    _ artifact: Artifact, cancelled: () -> Bool
+  ) throws -> (bytes: Int64, modified: Date, evidence: [String]) {
+    let project = try DirectoryDescriptor(path: artifact.projectPath)
+    let root = try DirectoryDescriptor(path: artifact.path)
+    let rootStat = try root.stat()
+    guard rootStat.mountID == (try project.stat()).mountID else {
+      throw AgentServiceError.refused("Artifact crosses a filesystem boundary")
+    }
+    var bytes: Int64 = rootStat.allocatedBytes
+    struct InodeKey: Hashable { let device: UInt64; let inode: UInt64 }
+    var seenHardlinks = Set<InodeKey>()
+    func walk(_ dir: DirectoryDescriptor, _ stamp: NodeStamp, depth: Int) throws {
+      if cancelled() { throw CancellationError() }
+      guard depth <= maximumDepth else {
+        throw AgentServiceError.refused("Build output is nested too deeply to inspect")
+      }
+      guard stamp.directory || stamp.regular || stamp.symbolicLink, stamp.mountID == rootStat.mountID
+      else { throw AgentServiceError.refused("Mounts and special files cannot be cleaned") }
+      for name in try dir.names() {
+        guard ![".git", ".hg", ".svn"].contains(name) else {
+          throw AgentServiceError.refused("Nested version-control data cannot be cleaned")
+        }
+        if cancelled() { throw CancellationError() }
+        let child = try dir.stat(name)
+        guard child.directory || child.regular || child.symbolicLink,
+          child.mountID == rootStat.mountID
+        else { throw AgentServiceError.refused("Mounts and special files cannot be cleaned") }
+        if child.directory {
+          let descriptor = try DirectoryDescriptor(parent: dir, name: name)
+          let opened = try descriptor.stat()
+          guard opened.sameIdentity(child) else {
+            throw AgentServiceError.refused("Directory changed during inspection")
+          }
+          bytes = bytes.addingClamped(child.allocatedBytes)
+          try walk(descriptor, child, depth: depth + 1)
+        } else if child.regular {
+          if child.links <= 1 || seenHardlinks.insert(InodeKey(device: child.device, inode: child.inode)).inserted {
+            bytes = bytes.addingClamped(child.allocatedBytes)
+          }
+        }
+      }
+      let current = try dir.stat()
+      guard current.sameIdentity(stamp) else {
+        throw AgentServiceError.refused("Directory changed during inspection")
+      }
+    }
+    try walk(root, rootStat, depth: 0)
+
+    var evidence: [String] = []
+    for name in artifact.kind.markerNames {
+      if let node = try? project.stat(name), node.regular {
+        guard node.size <= 65_536 else {
+          throw AgentServiceError.refused("Project marker exceeds bounded evidence size")
+        }
+        var count = 0
+        guard let pointer = name.withCString({ hmd_read_evidence(project.fd, $0, &count, 65_536) })
+        else { throw AgentServiceError.refused("Project marker changed during inspection") }
+        hmd_free(pointer)
+        guard try project.stat(name) == node else {
+          throw AgentServiceError.refused("Project marker changed during inspection")
+        }
+        evidence.append(name)
+      }
+    }
+    guard !evidence.isEmpty else {
+      throw AgentServiceError.refused("No bounded project marker evidence")
+    }
+    if artifact.kind == .terraformProviders {
+      for name in try project.names()
+      where ["tf", "tofu"].contains(URL(fileURLWithPath: name).pathExtension) {
+        let node = try project.stat(name)
+        guard node.regular else {
+          throw AgentServiceError.refused("Terraform source evidence is not a regular file")
+        }
+        evidence.append(name)
+      }
+    }
+    return (bytes, rootStat.modified, evidence.sorted())
+  }
   /// Explicit interactive override: permit changing contents, but never follow links,
   /// cross mounts, remove nested version control, or accept a replaced root.
   static func removeActive(_ artifact: Artifact, stamp: ArtifactStamp, cancelled: () -> Bool) throws -> Int64 {
@@ -246,6 +330,67 @@ struct ArtifactFilesystem {
       throw AgentServiceError.refused("Could not remove artifact directory")
     }
     return removed.addingClamped(expected.allocatedBytes)
+  }
+
+  /// Fast interactive override backed by multi-threaded C `getattrlistbulk(2)` preflight and
+  /// parallel `openat(O_NOFOLLOW)` + `unlinkat` deletion.
+  /// Enforces the same safety guarantees as `removeActive` (no symlink following, no mount
+  /// crossing, refuses nested `.git`/`.hg`/`.svn` before unlinking anything, refuses special
+  /// files, depth > 256, or a replaced root) without allocating a Swift dictionary for every file.
+  static func removeActiveFast(
+    _ artifact: Artifact,
+    stamp: ArtifactStamp,
+    cancelled: () -> Bool
+  ) throws -> Int64 {
+    guard let expected = stamp.nodes[""] else {
+      throw AgentServiceError.refused("Artifact replaced before deletion")
+    }
+    let physical = PathSafety.physicalSystemPath(artifact.url)
+    let threads = max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))
+
+    func mapReason(_ reason: FastFilesystem.RemovalFailureReason, phase: String) -> Error {
+      switch reason {
+      case .replaced:
+        return AgentServiceError.refused("Artifact replaced \(phase)")
+      case .nestedVCS:
+        return AgentServiceError.refused("Nested version-control data cannot be cleaned")
+      case .mountOrSpecial:
+        return AgentServiceError.refused("Mounts and special files cannot be cleaned")
+      case .tooDeep:
+        return AgentServiceError.refused("Build output is nested too deeply to \(phase == "before deletion" ? "inspect" : "delete")")
+      case .ioError:
+        return AgentServiceError.refused("Could not remove artifact directory. A running build may be recreating files.")
+      case .cancelled:
+        return CancellationError()
+      }
+    }
+
+    do {
+      try FastFilesystem.verifyRemovableTree(
+        atPath: physical.path,
+        expectedDevice: expected.device,
+        expectedMountID: expected.mountID,
+        expectedInode: expected.inode,
+        maxThreads: threads,
+        cancelled: cancelled
+      )
+    } catch let reason as FastFilesystem.RemovalFailureReason {
+      throw mapReason(reason, phase: "before deletion")
+    }
+
+    do {
+      return try FastFilesystem.removeTree(
+        parentPath: physical.deletingLastPathComponent().path,
+        name: physical.lastPathComponent,
+        expectedDevice: expected.device,
+        expectedMountID: expected.mountID,
+        expectedInode: expected.inode,
+        maxThreads: threads,
+        cancelled: cancelled
+      )
+    } catch let reason as FastFilesystem.RemovalFailureReason {
+      throw mapReason(reason, phase: "during deletion")
+    }
   }
 
   /// Rechecks every entry before unlinking it through its open parent descriptor.

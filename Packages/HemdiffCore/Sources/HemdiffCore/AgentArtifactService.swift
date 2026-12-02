@@ -98,12 +98,11 @@ public final class AgentArtifactService {
     var errors: [String] = []
     var visited = 0
     let pruned = Self.prunedDirectories
-    func visit(_ url: URL, root: AgentRoot, mountID: UInt64, depth: Int) throws {
+    func visit(_ directory: DirectoryDescriptor, url: URL, root: AgentRoot, mountID: UInt64, depth: Int) throws {
       if cancelled() { throw CancellationError() }
       guard depth <= ArtifactFilesystem.maximumDepth else {
         throw AgentServiceError.refused("Directory nested too deeply to scan: \(url.path)")
       }
-      let directory = try DirectoryDescriptor(path: url.path)
       guard try directory.stat().mountID == mountID else {
         throw AgentServiceError.refused("Mount boundary skipped: \(url.path)")
       }
@@ -124,16 +123,14 @@ public final class AgentArtifactService {
           let artifact = Artifact(
             kind: kind, path: output.path, projectPath: url.path, allocatedBytes: 0, createdAt: nil,
             modifiedAt: nil, fileIdentity: identity)
-          let stamp = try ArtifactFilesystem.snapshot(
-            artifact, quietInterval: 0, now: Date(), cancelled: cancelled)
-          let bytes = stamp.nodes.values.reduce(Int64(0)) { $0.addingClamped($1.allocatedBytes) }
+          let inspected = try ArtifactFilesystem.inspectInventory(artifact, cancelled: cancelled)
           let measured = Artifact(
-            kind: kind, path: output.path, projectPath: url.path, allocatedBytes: bytes,
-            createdAt: nil, modifiedAt: stamp.nodes[""]?.modified, fileIdentity: identity)
+            kind: kind, path: output.path, projectPath: url.path, allocatedBytes: inspected.bytes,
+            createdAt: nil, modifiedAt: inspected.modified, fileIdentity: identity)
           candidates.append(
             ArtifactCandidate(
               id: measured.id, rootID: root.id, artifact: measured,
-              evidence: stamp.markers.keys.sorted(), authorized: root.grantedKinds.contains(kind)))
+              evidence: inspected.evidence, authorized: root.grantedKinds.contains(kind)))
           artifactFirstComponents.insert(String(kind.folderName.split(separator: "/")[0]))
         } catch is CancellationError { throw CancellationError() } catch {
           errors.append("\(output.path): \(error.localizedDescription)")
@@ -145,8 +142,10 @@ public final class AgentArtifactService {
         let child = try directory.stat(name)
         if child.directory {
           do {
+            let childDescriptor = try DirectoryDescriptor(parent: directory, name: name)
             try visit(
-              url.appendingPathComponent(name, isDirectory: true), root: root, mountID: mountID,
+              childDescriptor,
+              url: url.appendingPathComponent(name, isDirectory: true), root: root, mountID: mountID,
               depth: depth + 1)
           } catch is CancellationError { throw CancellationError() } catch {
             errors.append(error.localizedDescription)
@@ -163,7 +162,8 @@ public final class AgentArtifactService {
         }
         let descriptor = try DirectoryDescriptor(path: root.path)
         try visit(
-          URL(fileURLWithPath: root.path), root: root, mountID: descriptor.stat().mountID, depth: 0)
+          descriptor,
+          url: URL(fileURLWithPath: root.path), root: root, mountID: descriptor.stat().mountID, depth: 0)
       } catch is CancellationError {
         wasCancelled = true
         break

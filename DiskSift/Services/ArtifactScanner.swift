@@ -1,37 +1,139 @@
+import Darwin
 import Foundation
+import HemdiffCore
+
+/// Thread-safe cancellation flag visible across Swift tasks, GCD workers, and C directory walkers.
+final class ScanCancelFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var cancelled = false
+
+    func cancel() {
+        lock.lock()
+        cancelled = true
+        lock.unlock()
+    }
+
+    var isCancelled: Bool {
+        lock.lock()
+        let value = cancelled
+        lock.unlock()
+        return value
+    }
+}
 
 struct ArtifactScanner: Sendable {
     var locator = ProjectLocator()
 
+    private final class EarlyMeasurementCache: @unchecked Sendable {
+        private let lock = NSLock()
+        private var entries: [String: (identity: ArtifactFileIdentity, measurement: FastDirectoryMeasurement)] = [:]
+
+        func store(path: String, identity: ArtifactFileIdentity, measurement: FastDirectoryMeasurement) {
+            lock.lock()
+            entries[path] = (identity, measurement)
+            lock.unlock()
+        }
+
+        func lookup(path: String, identity: ArtifactFileIdentity) -> FastDirectoryMeasurement? {
+            lock.lock()
+            let cached = entries[path]
+            lock.unlock()
+            guard let cached, cached.identity == identity else { return nil }
+            return cached.measurement
+        }
+    }
+
     func scan(
         configuration: ScanConfiguration,
-        progress: @escaping @Sendable (ScanProgress) -> Void = { _ in }
+        progress: @escaping @Sendable (ScanProgress) -> Void = { _ in },
+        onArtifactsUpdated: (@Sendable ([Artifact], [ScannedCategory]) -> Void)? = nil
     ) async throws -> DiskSnapshot {
+        let cancelFlag = ScanCancelFlag()
+        if Task.isCancelled { cancelFlag.cancel() }
+        let locator = self.locator
+
         let work = Task.detached(priority: .utility) {
-            let startedAt = Date()
-            let reporter = ScanProgressReporter(progress)
-            let index = try ContentIndex.temporary()
-            var published = false
-            defer { if !published { index.discard() } }
-            let discovery = try locator.locate(configuration: configuration, contentIndex: index, progress: { reporter.send($0) })
-            var result = try Self.measure(
-                discovery: discovery,
+            try Self.performScan(
+                locator: locator,
                 configuration: configuration,
-                progress: { reporter.send($0) },
-                startedAt: startedAt
+                cancelFlag: cancelFlag,
+                progress: progress,
+                onArtifactsUpdated: onArtifactsUpdated
             )
-            try index.finish()
-            try Task.checkCancellation()
-            result.content.indexPath = index.path
-            published = true
-            return result
         }
 
         return try await withTaskCancellationHandler {
             try await work.value
         } onCancel: {
+            cancelFlag.cancel()
             work.cancel()
         }
+    }
+
+    private static func performScan(
+        locator: ProjectLocator,
+        configuration: ScanConfiguration,
+        cancelFlag: ScanCancelFlag,
+        progress: @escaping @Sendable (ScanProgress) -> Void,
+        onArtifactsUpdated: (@Sendable ([Artifact], [ScannedCategory]) -> Void)?
+    ) throws -> DiskSnapshot {
+        let startedAt = Date()
+        let reporter = ScanProgressReporter(progress)
+        let isCancelled: @Sendable () -> Bool = { cancelFlag.isCancelled || Task.isCancelled }
+        let index = try ContentIndex.temporary()
+        var published = false
+        defer { if !published { index.discard() } }
+
+        let earlyCache = EarlyMeasurementCache()
+        let earlyGroup = DispatchGroup()
+        let onEarlyMarkers: (@Sendable ([ProjectMarker]) -> Void)?
+        if let publish = onArtifactsUpdated {
+            onEarlyMarkers = { @Sendable earlyMarkers in
+                earlyGroup.enter()
+                DispatchQueue.global(qos: .utility).async {
+                    defer { earlyGroup.leave() }
+                    guard !isCancelled() else { return }
+                    if let partial = try? Self.measureMarkers(
+                        earlyMarkers,
+                        isCancelled: isCancelled,
+                        progress: { reporter.send($0) },
+                        cache: earlyCache,
+                        recordToCache: true
+                    ), !partial.artifacts.isEmpty, !isCancelled() {
+                        publish(partial.artifacts, partial.categories)
+                    }
+                }
+            }
+        } else {
+            onEarlyMarkers = nil
+        }
+
+        let discovery = try locator.locate(
+            configuration: configuration,
+            contentIndex: index,
+            isCancelled: isCancelled,
+            progress: { reporter.send($0) },
+            onEarlyMarkers: onEarlyMarkers
+        )
+        earlyGroup.wait()
+        if isCancelled() { throw CancellationError() }
+
+        var result = try Self.measure(
+            discovery: discovery,
+            configuration: configuration,
+            isCancelled: isCancelled,
+            progress: { reporter.send($0) },
+            cache: earlyCache,
+            startedAt: startedAt
+        )
+        if let onArtifactsUpdated, !result.artifacts.isEmpty, !isCancelled() {
+            onArtifactsUpdated(result.artifacts, result.categories)
+        }
+        try index.finish()
+        if isCancelled() { throw CancellationError() }
+        result.content.indexPath = index.path
+        published = true
+        return result
     }
 
     func scan(
@@ -67,30 +169,82 @@ struct ArtifactScanner: Sendable {
         return result
     }
 
+    private struct Candidate: Sendable {
+        let marker: ProjectMarker
+        let artifactURL: URL
+        let fileIdentity: ArtifactFileIdentity
+        let createdAt: Date?
+        let modifiedAt: Date?
+    }
+
+    private enum MeasurementOutcome: Sendable {
+        case measured(Candidate, FastDirectoryMeasurement)
+        case skippedError
+        case cancelled
+    }
+
+    private struct MeasuredBatch: Sendable {
+        let artifacts: [Artifact]
+        let categories: [ScannedCategory]
+        let filesVisited: Int
+        let directoriesVisited: Int
+        let errorsSkipped: Int
+    }
+
     private static func measure(
         discovery: ProjectDiscovery,
         configuration: ScanConfiguration,
+        isCancelled: @escaping @Sendable () -> Bool,
         progress: @escaping @Sendable (ScanProgress) -> Void,
+        cache: EarlyMeasurementCache? = nil,
         startedAt: Date
     ) throws -> DiskSnapshot {
-        var artifacts: [Artifact] = []
-        var categoryBytes: [String: Int64] = [:]
-        var categoryMetadata: [String: (name: String, path: String)] = [:]
-        var filesVisited = 0
-        var directoriesVisited = 0
-        var errorsSkipped = discovery.errorsSkipped
-        var bytesMeasured: Int64 = 0
-        var lastProgress = Date.distantPast
-        var measuredPaths = Set<String>()
-        var measuredContainers: [URL] = []
+        let batch = try measureMarkers(
+            discovery.markers,
+            isCancelled: isCancelled,
+            progress: progress,
+            cache: cache,
+            recordToCache: false
+        )
+        let roots = (
+            configuration.automaticDiscoveryRoot.map { [$0] } ?? []
+        ) + normalizedRoots(configuration.explicitRoots)
 
-        let orderedMarkers = discovery.markers.sorted {
+        return DiskSnapshot(
+            schemaVersion: DiskSnapshot.currentSchemaVersion,
+            roots: roots.map(\.path),
+            startedAt: startedAt,
+            finishedAt: Date(),
+            filesVisited: batch.filesVisited,
+            directoriesVisited: batch.directoriesVisited,
+            errorsSkipped: discovery.errorsSkipped + batch.errorsSkipped,
+            categories: batch.categories,
+            artifacts: batch.artifacts,
+            content: discovery.content
+        )
+    }
+
+    private static func measureMarkers(
+        _ markers: [ProjectMarker],
+        isCancelled: @escaping @Sendable () -> Bool,
+        progress: @escaping @Sendable (ScanProgress) -> Void,
+        cache: EarlyMeasurementCache?,
+        recordToCache: Bool
+    ) throws -> MeasuredBatch {
+        var errorsSkipped = 0
+        var measuredPaths = Set<String>()
+        var acceptedContainers: [String] = []
+        var candidates: [Candidate] = []
+
+        let orderedMarkers = markers.sorted {
             let left = $0.artifactURL ?? $0.projectURL.appendingPathComponent($0.kind.folderName)
             let right = $1.artifactURL ?? $1.projectURL.appendingPathComponent($1.kind.folderName)
             return left.path.count == right.path.count ? left.path < right.path : left.path.count < right.path.count
         }
+        candidates.reserveCapacity(orderedMarkers.count)
+
         for marker in orderedMarkers {
-            try Task.checkCancellation()
+            if isCancelled() { throw CancellationError() }
             let artifactURL = (
                 marker.artifactURL
                     ?? marker.projectURL.appendingPathComponent(
@@ -98,76 +252,194 @@ struct ArtifactScanner: Sendable {
                         isDirectory: true
                     )
             ).standardizedFileURL
-            guard measuredPaths.insert(artifactURL.path).inserted else { continue }
-            guard !measuredContainers.contains(where: { PathSafety.contains(artifactURL, in: $0) }) else { continue }
+            let artifactPath = artifactURL.path
+            guard measuredPaths.insert(artifactPath).inserted else { continue }
+            guard !acceptedContainers.contains(where: { PathSafety.contains(path: artifactPath, in: $0) }) else { continue }
 
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(
-                atPath: artifactURL.path,
-                isDirectory: &isDirectory
-            ), isDirectory.boolValue else {
-                continue
-            }
+            var info = stat()
+            guard artifactPath.withCString({ lstat($0, &info) }) == 0 else { continue }
+            guard (info.st_mode & S_IFMT) == S_IFDIR else { continue }
+            guard !PathSafety.hasSymbolicLink(atStandardizedPath: artifactPath) else { continue }
 
-            do {
-                guard !PathSafety.hasSymbolicLink(in: artifactURL) else { continue }
-                let values = try artifactURL.resourceValues(
-                    forKeys: [.isSymbolicLinkKey, .creationDateKey, .contentModificationDateKey]
+            let fileIdentity = ArtifactFileIdentity(
+                volume: UInt64(bitPattern: Int64(info.st_dev)),
+                file: UInt64(info.st_ino)
+            )
+            let createdAt: Date? = info.st_birthtimespec.tv_sec > 0
+                ? Date(timeIntervalSince1970: Double(info.st_birthtimespec.tv_sec) + Double(info.st_birthtimespec.tv_nsec) / 1_000_000_000.0)
+                : nil
+            let modifiedAt = Date(
+                timeIntervalSince1970: Double(info.st_mtimespec.tv_sec) + Double(info.st_mtimespec.tv_nsec) / 1_000_000_000.0
+            )
+            acceptedContainers.append(artifactPath)
+            candidates.append(
+                Candidate(
+                    marker: marker,
+                    artifactURL: artifactURL,
+                    fileIdentity: fileIdentity,
+                    createdAt: createdAt,
+                    modifiedAt: modifiedAt
                 )
-                guard values.isSymbolicLink != true else { continue }
+            )
+        }
 
-                let fileIdentity = try ArtifactFileIdentity.capture(at: artifactURL)
-                let measured = try measureDirectory(artifactURL)
-                guard try ArtifactFileIdentity.capture(at: artifactURL) == fileIdentity else {
-                    errorsSkipped += 1
-                    continue
+        let cores = max(1, ProcessInfo.processInfo.activeProcessorCount)
+        let outerWorkers = min(candidates.count, cores)
+        let innerThreads = max(1, min(4, cores / max(1, outerWorkers)))
+
+        let outcomes = UnsafeMutableBufferPointer<MeasurementOutcome?>.allocate(capacity: candidates.count)
+        outcomes.initialize(repeating: nil)
+        defer {
+            outcomes.deinitialize()
+            outcomes.deallocate()
+        }
+
+        let stateLock = NSLock()
+        var nextIndex = 0
+        var runningFiles = 0
+        var runningDirectories = 0
+        var runningArtifacts = 0
+        var runningBytes: Int64 = 0
+
+        @Sendable func resolveCandidate(_ candidate: Candidate) -> MeasurementOutcome {
+            if !recordToCache, let cached = cache?.lookup(path: candidate.artifactURL.path, identity: candidate.fileIdentity) {
+                return .measured(candidate, cached)
+            }
+            let outcome = measureCandidate(candidate, maxThreads: innerThreads, isCancelled: isCancelled)
+            if recordToCache, case let .measured(_, measured) = outcome {
+                cache?.store(path: candidate.artifactURL.path, identity: candidate.fileIdentity, measurement: measured)
+            }
+            return outcome
+        }
+
+        if outerWorkers <= 1 {
+            for idx in candidates.indices {
+                if isCancelled() { throw CancellationError() }
+                let candidate = candidates[idx]
+                let outcome = resolveCandidate(candidate)
+                if case .cancelled = outcome { throw CancellationError() }
+                outcomes[idx] = outcome
+                if case let .measured(_, measured) = outcome {
+                    runningFiles += measured.files
+                    runningDirectories += measured.directories
+                    runningArtifacts += 1
+                    runningBytes += measured.bytes
+                    progress(
+                        ScanProgress(
+                            currentPath: candidate.artifactURL.path,
+                            entriesVisited: runningFiles + runningDirectories,
+                            artifactsFound: runningArtifacts,
+                            bytesMeasured: runningBytes
+                        )
+                    )
                 }
-                measuredContainers.append(artifactURL)
+            }
+        } else {
+            DispatchQueue.concurrentPerform(iterations: outerWorkers) { _ in
+                while true {
+                    if isCancelled() { return }
+                    stateLock.lock()
+                    let idx = nextIndex
+                    if idx >= candidates.count {
+                        stateLock.unlock()
+                        return
+                    }
+                    nextIndex += 1
+                    stateLock.unlock()
+
+                    let candidate = candidates[idx]
+                    let outcome = resolveCandidate(candidate)
+                    outcomes[idx] = outcome
+
+                    if case let .measured(_, measured) = outcome {
+                        stateLock.lock()
+                        runningFiles += measured.files
+                        runningDirectories += measured.directories
+                        runningArtifacts += 1
+                        runningBytes += measured.bytes
+                        let snapshotProgress = ScanProgress(
+                            currentPath: candidate.artifactURL.path,
+                            entriesVisited: runningFiles + runningDirectories,
+                            artifactsFound: runningArtifacts,
+                            bytesMeasured: runningBytes
+                        )
+                        stateLock.unlock()
+                        progress(snapshotProgress)
+                    } else if case .cancelled = outcome {
+                        return
+                    }
+                }
+            }
+            if isCancelled() { throw CancellationError() }
+        }
+
+        var artifacts: [Artifact] = []
+        artifacts.reserveCapacity(candidates.count)
+        var categoryBytes: [String: Int64] = [:]
+        var categoryMetadata: [String: (name: String, path: String)] = [:]
+        var filesVisited = 0
+        var directoriesVisited = 0
+        var enclosingRepoCache: [String: GitRepository?] = [:]
+        var scopedRepoCache: [String: GitRepository?] = [:]
+
+        for idx in candidates.indices {
+            guard let outcome = outcomes[idx] else { continue }
+            switch outcome {
+            case .cancelled:
+                throw CancellationError()
+            case .skippedError:
+                errorsSkipped += 1
+            case let .measured(candidate, measured):
                 filesVisited += measured.files
                 directoriesVisited += measured.directories
                 errorsSkipped += measured.errors
-                bytesMeasured += measured.bytes
-                let repository = GitRepository.enclosing(marker.projectURL)
+
+                let projectPath = candidate.marker.projectURL.path
+                let repository: GitRepository?
+                if let cached = enclosingRepoCache[projectPath] {
+                    repository = cached
+                } else {
+                    let resolved = GitRepository.enclosing(candidate.marker.projectURL)
+                    enclosingRepoCache[projectPath] = resolved
+                    repository = resolved
+                }
+
+                let scopeKey = "\(projectPath)\0\(candidate.marker.scopeRoot.path)"
+                let scopedRepository: GitRepository?
+                if let cached = scopedRepoCache[scopeKey] {
+                    scopedRepository = cached
+                } else {
+                    let resolved = GitRepository.enclosing(
+                        candidate.marker.projectURL,
+                        stoppingAt: candidate.marker.scopeRoot
+                    )
+                    scopedRepoCache[scopeKey] = resolved
+                    scopedRepository = resolved
+                }
+                let worktreeName = (scopedRepository?.isLinkedWorktree == true)
+                    ? scopedRepository?.root.lastPathComponent
+                    : nil
 
                 let category = categoryIdentity(
-                    for: marker.projectURL,
-                    root: marker.scopeRoot
+                    for: candidate.marker.projectURL,
+                    root: candidate.marker.scopeRoot
                 )
                 categoryBytes[category.id, default: 0] += measured.bytes
                 categoryMetadata[category.id] = (category.name, category.path)
                 artifacts.append(
                     Artifact(
-                        kind: marker.kind,
-                        path: artifactURL.path,
-                        projectPath: marker.projectURL.path,
+                        kind: candidate.marker.kind,
+                        path: candidate.artifactURL.path,
+                        projectPath: projectPath,
                         repositoryRootPath: repository?.root.path,
                         repositoryCommonPath: repository?.commonDirectory.path,
                         allocatedBytes: measured.bytes,
-                        createdAt: values.creationDate,
-                        modifiedAt: values.contentModificationDate,
-                        worktreeName: gitWorktreeName(
-                            for: marker.projectURL,
-                            stoppingAt: marker.scopeRoot
-                        ),
-                        fileIdentity: fileIdentity
+                        createdAt: candidate.createdAt,
+                        modifiedAt: candidate.modifiedAt,
+                        worktreeName: worktreeName,
+                        fileIdentity: candidate.fileIdentity
                     )
                 )
-
-                if Date().timeIntervalSince(lastProgress) >= 0.25 {
-                    lastProgress = Date()
-                    progress(
-                        ScanProgress(
-                            currentPath: artifactURL.path,
-                            entriesVisited: filesVisited + directoriesVisited,
-                            artifactsFound: artifacts.count,
-                            bytesMeasured: bytesMeasured
-                        )
-                    )
-                }
-            } catch is CancellationError {
-                throw CancellationError()
-            } catch {
-                errorsSkipped += 1
             }
         }
 
@@ -181,53 +453,53 @@ struct ArtifactScanner: Sendable {
             )
         }.sorted { $0.allocatedBytes > $1.allocatedBytes }
 
-        let roots = (
-            configuration.automaticDiscoveryRoot.map { [$0] } ?? []
-        ) + normalizedRoots(configuration.explicitRoots)
-
-        return DiskSnapshot(
-            schemaVersion: DiskSnapshot.currentSchemaVersion,
-            roots: roots.map(\.path),
-            startedAt: startedAt,
-            finishedAt: Date(),
+        return MeasuredBatch(
+            artifacts: artifacts.sorted { $0.allocatedBytes > $1.allocatedBytes },
+            categories: categories,
             filesVisited: filesVisited,
             directoriesVisited: directoriesVisited,
-            errorsSkipped: errorsSkipped,
-            categories: categories,
-            artifacts: artifacts.sorted { $0.allocatedBytes > $1.allocatedBytes },
-            content: discovery.content
+            errorsSkipped: errorsSkipped
         )
     }
 
-    private static func gitWorktreeName(for projectURL: URL, stoppingAt root: URL) -> String? {
-        guard let repository = GitRepository.enclosing(projectURL, stoppingAt: root),
-              repository.isLinkedWorktree else { return nil }
-        return repository.root.lastPathComponent
+    private static func measureCandidate(
+        _ candidate: Candidate,
+        maxThreads: Int,
+        isCancelled: @escaping @Sendable () -> Bool
+    ) -> MeasurementOutcome {
+        do {
+            let measured = try FastFilesystem.measureDirectory(
+                atPath: candidate.artifactURL.path,
+                maxThreads: maxThreads,
+                cancelled: isCancelled
+            )
+            guard try ArtifactFileIdentity.capture(at: candidate.artifactURL) == candidate.fileIdentity else {
+                return .skippedError
+            }
+            return .measured(candidate, measured)
+        } catch is CancellationError {
+            return .cancelled
+        } catch {
+            return .skippedError
+        }
     }
 
-    static func measureDirectory(_ url: URL) throws -> (
+    static func measureDirectory(
+        _ url: URL,
+        maxThreads: Int = min(4, max(1, ProcessInfo.processInfo.activeProcessorCount)),
+        cancelled: @escaping () -> Bool = { Task.isCancelled }
+    ) throws -> (
         bytes: Int64,
         files: Int,
         directories: Int,
         errors: Int
     ) {
-        let data = try ScanProcess.output(executable: "/usr/sbin/taskpolicy", arguments: [
-            "-b",
-            "-d", "throttle",
-            "-c", "utility",
-            "/usr/bin/du",
-            "-skx",
-            url.path,
-        ])
-        guard let text = String(data: data, encoding: .utf8),
-              let kilobytesText = text.split(whereSeparator: \.isWhitespace).first,
-              let kilobytes = Int64(kilobytesText), kilobytes >= 0,
-              kilobytes <= Int64.max / 1_024
-        else {
-            throw CocoaError(.fileReadUnknown)
-        }
-
-        return (kilobytes * 1_024, 0, 1, 0)
+        let measured = try FastFilesystem.measureDirectory(
+            atPath: url.standardizedFileURL.path,
+            maxThreads: maxThreads,
+            cancelled: cancelled
+        )
+        return (measured.bytes, measured.files, measured.directories, measured.errors)
     }
 
     private static func categoryIdentity(for url: URL, root: URL) -> (

@@ -1,4 +1,11 @@
 import Foundation
+#if canImport(Darwin)
+import Darwin
+#elseif canImport(Glibc)
+import Glibc
+#elseif canImport(Musl)
+import Musl
+#endif
 
 public enum ArtifactKind: String, Codable, CaseIterable, Identifiable, Sendable {
     case rustTarget
@@ -98,13 +105,17 @@ public struct ArtifactFileIdentity: Codable, Hashable, Sendable {
     }
 
     public static func capture(at url: URL) throws -> ArtifactFileIdentity {
-        let attributes = try FileManager.default.attributesOfItem(atPath: url.path)
-        guard let volume = (attributes[.systemNumber] as? NSNumber)?.uint64Value,
-              let file = (attributes[.systemFileNumber] as? NSNumber)?.uint64Value
-        else {
+        var info = stat()
+        guard url.withUnsafeFileSystemRepresentation({ ptr in
+            guard let ptr else { return Int32(-1) }
+            return lstat(ptr, &info)
+        }) == 0 else {
             throw CocoaError(.fileReadUnknown)
         }
-        return ArtifactFileIdentity(volume: volume, file: file)
+        return ArtifactFileIdentity(
+            volume: UInt64(bitPattern: Int64(truncatingIfNeeded: info.st_dev)),
+            file: UInt64(info.st_ino)
+        )
     }
 }
 

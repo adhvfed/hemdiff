@@ -27,8 +27,6 @@ public enum ArtifactRules {
     }
 
     private static func regularFile(_ url: URL) -> Bool {
-        guard !PathSafety.hasSymbolicLink(in: url),
-              let values = try? url.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey]) else { return false }
-        return values.isRegularFile == true && values.isSymbolicLink != true
+        PathSafety.isRegularFile(url)
     }
 }

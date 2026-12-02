@@ -179,9 +179,15 @@ final class AppModel: ObservableObject {
                 self?.scanProgress = nil
             }
             do {
-                let completed = try await scanner.scan(configuration: configuration) { progress in
-                    progressRelay.send(progress)
-                }
+                let completed = try await scanner.scan(
+                    configuration: configuration,
+                    progress: { progress in
+                        progressRelay.send(progress)
+                    },
+                    onArtifactsUpdated: { artifacts, categories in
+                        progressRelay.sendArtifacts(artifacts, categories: categories)
+                    }
+                )
                 guard let self, !Task.isCancelled else { return }
                 let previousIndex = self.snapshot.content.indexPath
                 self.snapshot = completed
@@ -455,6 +461,35 @@ final class AppModel: ObservableObject {
         scanProgress = progress
     }
 
+    fileprivate func receivePartialArtifacts(
+        _ artifacts: [Artifact],
+        categories: [ScannedCategory],
+        generation: UUID
+    ) {
+        guard generation == scanGeneration,
+              isScanning,
+              scanTask?.isCancelled != true,
+              !isReviewingDeletion,
+              !artifacts.isEmpty else { return }
+        if snapshot.artifacts.isEmpty {
+            snapshot.artifacts = artifacts
+            snapshot.categories = categories
+        } else {
+            var byID = Dictionary(uniqueKeysWithValues: snapshot.artifacts.map { ($0.id, $0) })
+            for artifact in artifacts {
+                byID[artifact.id] = artifact
+            }
+            snapshot.artifacts = byID.values.sorted { $0.allocatedBytes > $1.allocatedBytes }
+            if !categories.isEmpty {
+                var catByID = Dictionary(uniqueKeysWithValues: snapshot.categories.map { ($0.id, $0) })
+                for category in categories {
+                    catByID[category.id] = category
+                }
+                snapshot.categories = catByID.values.sorted { $0.allocatedBytes > $1.allocatedBytes }
+            }
+        }
+    }
+
     private func persistRoots() {
         defaults.set(scanRoots.map(\.path), forKey: Self.rootsDefaultsKey)
     }
@@ -473,6 +508,13 @@ private final class ScanProgressRelay: @unchecked Sendable {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
             self.model?.receiveScanProgress(progress, generation: self.generation)
+        }
+    }
+
+    func sendArtifacts(_ artifacts: [Artifact], categories: [ScannedCategory]) {
+        DispatchQueue.main.async { [weak self] in
+            guard let self else { return }
+            self.model?.receivePartialArtifacts(artifacts, categories: categories, generation: self.generation)
         }
     }
 }

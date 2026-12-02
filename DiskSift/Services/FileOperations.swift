@@ -83,19 +83,80 @@ struct FileOperations: Sendable {
     func measureTrash(roots: [URL]? = nil) async -> TrashSnapshot {
         await Task.detached(priority: .utility) {
             var snapshot = TrashSnapshot(roots: roots ?? trashRoots())
+            let cores = max(1, ProcessInfo.processInfo.activeProcessorCount)
             for root in snapshot.roots {
                 do {
                     guard !PathSafety.hasSymbolicLink(in: root) else { throw CocoaError(.fileReadNoPermission) }
-                    let children = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileAllocatedSizeKey])
-                    for child in children where child.lastPathComponent != ".DS_Store" {
+                    let children = try FileManager.default.contentsOfDirectory(
+                        at: root,
+                        includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileAllocatedSizeKey]
+                    ).filter { $0.lastPathComponent != ".DS_Store" }
+                    guard !children.isEmpty else { continue }
+
+                    let outerWorkers = min(children.count, cores)
+                    let innerThreads = max(1, min(4, cores / max(1, outerWorkers)))
+                    let results = UnsafeMutableBufferPointer<ContentItem?>.allocate(capacity: children.count)
+                    results.initialize(repeating: nil)
+                    defer {
+                        results.deinitialize()
+                        results.deallocate()
+                    }
+                    let failed = UnsafeMutableBufferPointer<Bool>.allocate(capacity: children.count)
+                    failed.initialize(repeating: false)
+                    defer {
+                        failed.deinitialize()
+                        failed.deallocate()
+                    }
+
+                    let measureChild: (Int) -> Void = { idx in
+                        let child = children[idx]
                         do {
                             let stamp = try FileStamp.capture(child)
                             let values = try child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey, .contentModificationDateKey, .fileAllocatedSizeKey])
                             let directory = values.isDirectory == true && values.isSymbolicLink != true
-                            let bytes = values.isSymbolicLink == true ? 0 : (directory ? try ArtifactScanner.measureDirectory(child).bytes : Int64(values.fileAllocatedSize ?? 0))
+                            let bytes = values.isSymbolicLink == true
+                                ? 0
+                                : (directory ? try ArtifactScanner.measureDirectory(child, maxThreads: innerThreads).bytes : Int64(values.fileAllocatedSize ?? 0))
                             guard try FileStamp.capture(child) == stamp else { throw CocoaError(.fileReadUnknown) }
-                            snapshot.items.append(ContentItem(path: child.standardizedFileURL.path, kind: ContentKind.classify(child, isDirectory: directory), allocatedBytes: bytes, modifiedAt: values.contentModificationDate, isPackage: directory, stamp: stamp))
-                        } catch { snapshot.errorsSkipped += 1 }
+                            results[idx] = ContentItem(
+                                path: child.standardizedFileURL.path,
+                                kind: ContentKind.classify(child, isDirectory: directory),
+                                allocatedBytes: bytes,
+                                modifiedAt: values.contentModificationDate,
+                                isPackage: directory,
+                                stamp: stamp
+                            )
+                        } catch {
+                            failed[idx] = true
+                        }
+                    }
+
+                    if outerWorkers <= 1 {
+                        for idx in children.indices { measureChild(idx) }
+                    } else {
+                        let lock = NSLock()
+                        var nextIndex = 0
+                        DispatchQueue.concurrentPerform(iterations: outerWorkers) { _ in
+                            while true {
+                                lock.lock()
+                                let idx = nextIndex
+                                if idx >= children.count {
+                                    lock.unlock()
+                                    return
+                                }
+                                nextIndex += 1
+                                lock.unlock()
+                                measureChild(idx)
+                            }
+                        }
+                    }
+
+                    for idx in children.indices {
+                        if let item = results[idx] {
+                            snapshot.items.append(item)
+                        } else if failed[idx] {
+                            snapshot.errorsSkipped += 1
+                        }
                     }
                 } catch {
                     if (error as? CocoaError)?.code != .fileReadNoSuchFile { snapshot.unavailableRoots.append(root.path) }

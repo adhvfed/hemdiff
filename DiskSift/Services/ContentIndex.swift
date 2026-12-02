@@ -29,17 +29,56 @@ struct ContentPage: Sendable {
 final class ContentIndex {
     private var database: OpaquePointer?
     private var insertStatement: OpaquePointer?
+    private var usesNativeColumns: Bool
     let path: String
-    private let encoder = JSONEncoder()
+    private lazy var encoder = JSONEncoder()
+    private lazy var decoder = JSONDecoder()
+
+    private static let nativeSelectColumns =
+        "path, kind, bytes, modified, is_package, has_stamp, stamp_dev, stamp_ino, stamp_size, stamp_mtime_sec, stamp_mtime_nsec, stamp_ctime_sec, stamp_ctime_nsec"
 
     init(path: String, create: Bool = false) throws {
         self.path = path
+        self.usesNativeColumns = create
         let flags = create ? SQLITE_OPEN_READWRITE | SQLITE_OPEN_CREATE : SQLITE_OPEN_READWRITE
         guard sqlite3_open_v2(path, &database, flags, nil) == SQLITE_OK else { throw CocoaError(.fileReadUnknown) }
         sqlite3_busy_timeout(database, 3_000)
         if create {
-            try execute("PRAGMA journal_mode=DELETE; CREATE TABLE files(path TEXT PRIMARY KEY, name TEXT, kind TEXT, bytes INTEGER, modified REAL, item BLOB); BEGIN TRANSACTION;")
-            guard sqlite3_prepare_v2(database, "INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?)", -1, &insertStatement, nil) == SQLITE_OK else { throw failure() }
+            try execute("""
+                PRAGMA locking_mode=EXCLUSIVE;
+                PRAGMA journal_mode=OFF;
+                PRAGMA synchronous=OFF;
+                PRAGMA temp_store=MEMORY;
+                PRAGMA cache_size=-65536;
+                CREATE TABLE files(
+                    path TEXT PRIMARY KEY,
+                    name TEXT,
+                    kind TEXT,
+                    bytes INTEGER,
+                    modified REAL,
+                    is_package INTEGER,
+                    has_stamp INTEGER,
+                    stamp_dev INTEGER,
+                    stamp_ino INTEGER,
+                    stamp_size INTEGER,
+                    stamp_mtime_sec INTEGER,
+                    stamp_mtime_nsec INTEGER,
+                    stamp_ctime_sec INTEGER,
+                    stamp_ctime_nsec INTEGER
+                );
+                BEGIN TRANSACTION;
+                """)
+            guard sqlite3_prepare_v2(
+                database,
+                "INSERT OR REPLACE INTO files VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                -1, &insertStatement, nil
+            ) == SQLITE_OK else { throw failure() }
+        } else {
+            let columns = try rows("PRAGMA table_info(files)", values: []) { statement -> String in
+                guard let text = sqlite3_column_text(statement, 1) else { return "" }
+                return String(cString: text)
+            }
+            usesNativeColumns = columns.contains("has_stamp")
         }
     }
 
@@ -66,29 +105,86 @@ final class ContentIndex {
 
     func append(_ item: ContentItem) throws {
         guard let statement = insertStatement else { throw failure() }
+        try bindAndStep(item, statement: statement)
+    }
+
+    func appendBatch(_ items: [ContentItem]) throws {
+        guard let statement = insertStatement else { throw failure() }
+        for item in items {
+            try bindAndStep(item, statement: statement)
+        }
+    }
+
+    private func bindAndStep(_ item: ContentItem, statement: OpaquePointer) throws {
         sqlite3_reset(statement)
-        sqlite3_clear_bindings(statement)
+        let name = Self.lastPathComponent(of: item.path)
         bind(item.path, to: statement, at: 1)
-        bind(item.url.lastPathComponent, to: statement, at: 2)
+        bind(name, to: statement, at: 2)
         bind(item.kind.rawValue, to: statement, at: 3)
         sqlite3_bind_int64(statement, 4, item.allocatedBytes)
-        sqlite3_bind_double(statement, 5, item.modifiedAt?.timeIntervalSince1970 ?? 0)
-        let data = try encoder.encode(item)
-        _ = data.withUnsafeBytes { sqlite3_bind_blob(statement, 6, $0.baseAddress, Int32(data.count), transient) }
+        if let modified = item.modifiedAt {
+            sqlite3_bind_double(statement, 5, modified.timeIntervalSince1970)
+        } else {
+            sqlite3_bind_null(statement, 5)
+        }
+        sqlite3_bind_int(statement, 6, item.isPackage ? 1 : 0)
+        if let stamp = item.stamp {
+            sqlite3_bind_int(statement, 7, 1)
+            sqlite3_bind_int64(statement, 8, stamp.device)
+            sqlite3_bind_int64(statement, 9, Int64(bitPattern: stamp.inode))
+            sqlite3_bind_int64(statement, 10, stamp.size)
+            sqlite3_bind_int64(statement, 11, stamp.modifiedSeconds)
+            sqlite3_bind_int64(statement, 12, stamp.modifiedNanos)
+            sqlite3_bind_int64(statement, 13, stamp.changedSeconds)
+            sqlite3_bind_int64(statement, 14, stamp.changedNanos)
+        } else {
+            sqlite3_bind_int(statement, 7, 0)
+            sqlite3_bind_null(statement, 8)
+            sqlite3_bind_null(statement, 9)
+            sqlite3_bind_null(statement, 10)
+            sqlite3_bind_null(statement, 11)
+            sqlite3_bind_null(statement, 12)
+            sqlite3_bind_null(statement, 13)
+            sqlite3_bind_null(statement, 14)
+        }
         guard sqlite3_step(statement) == SQLITE_DONE else { throw failure() }
     }
 
     func finish() throws {
-        try execute("COMMIT; CREATE INDEX by_size ON files(bytes DESC, path); CREATE INDEX by_kind ON files(kind, bytes DESC); CREATE INDEX by_name ON files(name COLLATE NOCASE, path);")
         sqlite3_finalize(insertStatement)
         insertStatement = nil
-        try execute("PRAGMA user_version=\(ContentKind.classificationVersion)")
+        try execute("""
+            COMMIT;
+            CREATE INDEX by_size ON files(bytes DESC, path);
+            CREATE INDEX by_kind ON files(kind, bytes DESC, path);
+            CREATE INDEX by_name ON files(name COLLATE NOCASE, path);
+            CREATE INDEX by_modified ON files(modified DESC, path);
+            PRAGMA user_version=\(ContentKind.classificationVersion);
+            PRAGMA locking_mode=NORMAL;
+            PRAGMA journal_mode=DELETE;
+            PRAGMA synchronous=NORMAL;
+            """)
+        // Perform a trivial read to release exclusive lock immediately after switching back to NORMAL.
+        _ = try? rows("SELECT 1 FROM files LIMIT 1", values: []) { _ in 0 }
     }
 
     func page(kinds: Set<ContentKind>, search: String, order: FileOrder, offset: Int, limit: Int = 250, excluding removedPaths: [String] = []) throws -> ContentPage {
         let types = kinds.map(\.rawValue).sorted()
-        var filter = (types.isEmpty ? "1" : "kind IN (\(types.map { _ in "?" }.joined(separator: ",")))")
-            + " AND instr(lower(path),lower(?)) > 0"
+        var predicates: [String] = []
+        var values: [String] = []
+        if !types.isEmpty {
+            predicates.append("kind IN (\(types.map { _ in "?" }.joined(separator: ",")))")
+            values.append(contentsOf: types)
+        }
+        if !search.isEmpty {
+            predicates.append("instr(lower(path),lower(?)) > 0")
+            values.append(search)
+        }
+        for removed in removedPaths {
+            predicates.append("NOT (path = ? OR (path >= ? AND path < ?))")
+            values += [removed, removed + "/", removed + "0"]
+        }
+        let whereClause = predicates.isEmpty ? "" : " WHERE " + predicates.joined(separator: " AND ")
         let ordering: String
         switch order {
         case .size: ordering = "bytes DESC, path"
@@ -96,13 +192,21 @@ final class ContentIndex {
         case .modified: ordering = "modified DESC, path"
         case .path: ordering = "path COLLATE NOCASE"
         }
-        var values = types + [search]
-        for removed in removedPaths {
-            filter += " AND NOT (path = ? OR (path >= ? AND path < ?))"
-            values += [removed, removed + "/", removed + "0"]
+        let countRows = try rows("SELECT count(*) FROM files\(whereClause)", values: values) { Int(sqlite3_column_int64($0, 0)) }
+        let items: [ContentItem]
+        if usesNativeColumns {
+            items = try rows(
+                "SELECT \(Self.nativeSelectColumns) FROM files\(whereClause) ORDER BY \(ordering) LIMIT \(max(1, limit)) OFFSET \(max(0, offset))",
+                values: values,
+                decodeNative
+            )
+        } else {
+            items = try rows(
+                "SELECT item FROM files\(whereClause) ORDER BY \(ordering) LIMIT \(max(1, limit)) OFFSET \(max(0, offset))",
+                values: values,
+                decodeLegacy
+            )
         }
-        let countRows = try rows("SELECT count(*) FROM files WHERE \(filter)", values: values) { Int(sqlite3_column_int64($0, 0)) }
-        let items = try rows("SELECT item FROM files WHERE \(filter) ORDER BY \(ordering) LIMIT \(max(1, limit)) OFFSET \(max(0, offset))", values: values, decode)
         return ContentPage(items: items, count: countRows.first ?? 0)
     }
 
@@ -125,24 +229,41 @@ final class ContentIndex {
         guard version < ContentKind.classificationVersion else { return false }
         try execute("BEGIN IMMEDIATE")
         do {
+            var updateStatement: OpaquePointer?
+            let updateSQL = usesNativeColumns ? "UPDATE files SET kind=? WHERE path=?" : "UPDATE files SET kind=?, item=? WHERE path=?"
+            guard sqlite3_prepare_v2(database, updateSQL, -1, &updateStatement, nil) == SQLITE_OK,
+                  let updateStatement else { throw failure() }
+            defer { sqlite3_finalize(updateStatement) }
+
             var cursor = ""
             while true {
-                let batch = try rows("SELECT item FROM files WHERE path > ? ORDER BY path LIMIT 1000", values: [cursor], decode)
+                let batch: [ContentItem]
+                if usesNativeColumns {
+                    batch = try rows(
+                        "SELECT \(Self.nativeSelectColumns) FROM files WHERE path > ? ORDER BY path LIMIT 1000",
+                        values: [cursor],
+                        decodeNative
+                    )
+                } else {
+                    batch = try rows("SELECT item FROM files WHERE path > ? ORDER BY path LIMIT 1000", values: [cursor], decodeLegacy)
+                }
                 guard !batch.isEmpty else { break }
                 for item in batch {
-                    let kind = ContentKind.classify(item.url, isDirectory: item.isPackage)
+                    let kind = ContentKind.classify(path: item.path, name: Self.lastPathComponent(of: item.path), isDirectory: item.isPackage)
                     if kind != item.kind {
-                        let updated = ContentItem(path: item.path, kind: kind, allocatedBytes: item.allocatedBytes,
-                                                  modifiedAt: item.modifiedAt, isPackage: item.isPackage, stamp: item.stamp)
-                        let data = try encoder.encode(updated)
-                        var statement: OpaquePointer?
-                        guard sqlite3_prepare_v2(database, "UPDATE files SET kind=?, item=? WHERE path=?", -1, &statement, nil) == SQLITE_OK,
-                              let statement else { throw failure() }
-                        defer { sqlite3_finalize(statement) }
-                        bind(kind.rawValue, to: statement, at: 1)
-                        _ = data.withUnsafeBytes { sqlite3_bind_blob(statement, 2, $0.baseAddress, Int32(data.count), transient) }
-                        bind(item.path, to: statement, at: 3)
-                        guard sqlite3_step(statement) == SQLITE_DONE else { throw failure() }
+                        sqlite3_reset(updateStatement)
+                        if usesNativeColumns {
+                            bind(kind.rawValue, to: updateStatement, at: 1)
+                            bind(item.path, to: updateStatement, at: 2)
+                        } else {
+                            let updated = ContentItem(path: item.path, kind: kind, allocatedBytes: item.allocatedBytes,
+                                                      modifiedAt: item.modifiedAt, isPackage: item.isPackage, stamp: item.stamp)
+                            let data = try encoder.encode(updated)
+                            bind(kind.rawValue, to: updateStatement, at: 1)
+                            _ = data.withUnsafeBytes { sqlite3_bind_blob(updateStatement, 2, $0.baseAddress, Int32(data.count), transient) }
+                            bind(item.path, to: updateStatement, at: 3)
+                        }
+                        guard sqlite3_step(updateStatement) == SQLITE_DONE else { throw failure() }
                     }
                 }
                 cursor = batch.last!.path
@@ -165,6 +286,15 @@ final class ContentIndex {
         return result
     }
 
+    private static func lastPathComponent(of path: String) -> String {
+        guard let slash = path.lastIndex(of: "/") else { return path }
+        let after = path.index(after: slash)
+        if after < path.endIndex {
+            return String(path[after...])
+        }
+        return URL(fileURLWithPath: path).lastPathComponent
+    }
+
     private var transient: sqlite3_destructor_type { unsafeBitCast(-1, to: sqlite3_destructor_type.self) }
     private func bind(_ value: String, to statement: OpaquePointer, at index: Int32) {
         _ = value.withCString { sqlite3_bind_text(statement, index, $0, -1, transient) }
@@ -185,9 +315,33 @@ final class ContentIndex {
             result.append(try read(statement))
         }
     }
-    private func decode(_ statement: OpaquePointer) throws -> ContentItem {
+    private func decodeNative(_ statement: OpaquePointer) throws -> ContentItem {
+        guard let pathPtr = sqlite3_column_text(statement, 0),
+              let kindPtr = sqlite3_column_text(statement, 1) else { throw failure() }
+        let path = String(cString: pathPtr)
+        let kind = ContentKind(rawValue: String(cString: kindPtr)) ?? .other
+        let bytes = sqlite3_column_int64(statement, 2)
+        let modifiedAt: Date? = sqlite3_column_type(statement, 3) == SQLITE_NULL
+            ? nil
+            : Date(timeIntervalSince1970: sqlite3_column_double(statement, 3))
+        let isPackage = sqlite3_column_int(statement, 4) != 0
+        let hasStamp = sqlite3_column_int(statement, 5) != 0
+        let stamp: FileStamp? = hasStamp
+            ? FileStamp(
+                device: sqlite3_column_int64(statement, 6),
+                inode: UInt64(bitPattern: sqlite3_column_int64(statement, 7)),
+                size: sqlite3_column_int64(statement, 8),
+                modifiedSeconds: sqlite3_column_int64(statement, 9),
+                modifiedNanos: sqlite3_column_int64(statement, 10),
+                changedSeconds: sqlite3_column_int64(statement, 11),
+                changedNanos: sqlite3_column_int64(statement, 12)
+            )
+            : nil
+        return ContentItem(path: path, kind: kind, allocatedBytes: bytes, modifiedAt: modifiedAt, isPackage: isPackage, stamp: stamp)
+    }
+    private func decodeLegacy(_ statement: OpaquePointer) throws -> ContentItem {
         guard let bytes = sqlite3_column_blob(statement, 0) else { throw failure() }
-        return try JSONDecoder().decode(ContentItem.self, from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0))))
+        return try decoder.decode(ContentItem.self, from: Data(bytes: bytes, count: Int(sqlite3_column_bytes(statement, 0))))
     }
     private func failure() -> NSError { NSError(domain: "DiskSift.ContentIndex", code: Int(sqlite3_errcode(database)), userInfo: [NSLocalizedDescriptionKey: "The file index could not be read or updated."]) }
 }

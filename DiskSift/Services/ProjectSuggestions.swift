@@ -1,4 +1,5 @@
 import Foundation
+import HemdiffCore
 
 struct ProjectSuggestion: Identifiable, Sendable {
     var id: String { url.path }
@@ -28,13 +29,13 @@ struct ProjectSuggestions: Sendable {
     var home = FileManager.default.homeDirectoryForCurrentUser
     var locator = ProjectLocator()
     static let commonNames = ["Projects", "Developer", "Development", "Code", "src", "Source", "Repos", "Repositories"]
+    private static let containerNames: Set<String> = Set(commonNames.map { $0.lowercased() } + [
+        "work", "workspace", "workspaces", "dev", "git", "ghq", "clones", "opensource",
+        "learning", "research", "experiments", "testing", "clients", "playground", "sandbox",
+    ])
     static func isContainerName(_ name: String) -> Bool {
-        let name = name.lowercased()
-        let names = Set(commonNames.map { $0.lowercased() } + [
-            "work", "workspace", "workspaces", "dev", "git", "ghq", "clones", "opensource",
-            "learning", "research", "experiments", "testing", "clients", "playground", "sandbox"
-        ])
-        return names.contains(name) || name.hasSuffix("projects") || name.hasSuffix("research")
+        let lower = name.lowercased()
+        return containerNames.contains(lower) || lower.hasSuffix("projects") || lower.hasSuffix("research")
     }
 
     private static let pruned: Set<String> = [".git", "node_modules", "target", "build", "dist", ".next", ".build", ".turbo", ".terraform", ".venv", "venv", "vendor", ".cache", ".pytest_cache", ".ruff_cache", ".mypy_cache"]
@@ -43,6 +44,9 @@ struct ProjectSuggestions: Sendable {
     /// Independent sources publish into one stream. Cancellation reaches both the
     /// directory walk and mdfind; all results delivered before stopping are retained.
     func find(onUpdate: @escaping @Sendable (ProjectSuggestionResult) async -> Void = { _ in }) async -> ProjectSuggestionResult {
+        let cancelFlag = ScanCancelFlag()
+        if Task.isCancelled { cancelFlag.cancel() }
+        let isCancelled: @Sendable () -> Bool = { cancelFlag.isCancelled || Task.isCancelled }
         let (stream, continuation) = AsyncStream<ProjectSearchEvent>.makeStream()
         let worker = Task.detached(priority: .utility) {
             let ticker = Task {
@@ -55,8 +59,8 @@ struct ProjectSuggestions: Sendable {
             }
             defer { ticker.cancel() }
             await withTaskGroup(of: Void.self) { group in
-                group.addTask { try? searchFolders { continuation.yield($0) } }
-                group.addTask { try? searchIndex { continuation.yield($0) } }
+                group.addTask { try? searchFolders(isCancelled: isCancelled) { continuation.yield($0) } }
+                group.addTask { try? searchIndex(isCancelled: isCancelled) { continuation.yield($0) } }
             }
             continuation.finish()
         }
@@ -73,18 +77,22 @@ struct ProjectSuggestions: Sendable {
                     dirty = false
                 }
             }
+            cancelFlag.cancel()
             worker.cancel()
             await worker.value
             await onUpdate(collected.result)
             return collected.result
-        } onCancel: { worker.cancel() }
+        } onCancel: {
+            cancelFlag.cancel()
+            worker.cancel()
+        }
     }
 
     // Synchronous entry point for deterministic discovery tests.
     func discover() throws -> ProjectSuggestionResult {
         var collected = CollectedProjects(home: home)
-        try searchFolders { collected.accept($0) }
-        try searchIndex { collected.accept($0) }
+        try searchFolders(isCancelled: { Task.isCancelled }) { collected.accept($0) }
+        try searchIndex(isCancelled: { Task.isCancelled }) { collected.accept($0) }
         return collected.result
     }
 
@@ -94,29 +102,55 @@ struct ProjectSuggestions: Sendable {
     }
 
     private func allowed(_ url: URL) -> Bool {
-        let components = url.standardizedFileURL.pathComponents
-        // Go module downloads contain real manifests but are dependencies, not workspaces.
-        let isGoModuleCache = zip(components, components.dropFirst()).contains { $0 == "pkg" && $1 == "mod" }
-        return !isGoModuleCache && url.standardizedFileURL != home.standardizedFileURL &&
-        !ProjectLocator.isAutomaticallyExcluded(url, home: home) &&
-        !url.pathComponents.contains(where: Self.pruned.contains) &&
-        PathSafety.isDirectory(url) &&
-        (try? url.resourceValues(forKeys: [.isPackageKey]).isPackage) != true
+        let standardized = url.standardizedFileURL
+        let path = standardized.path
+        let homePath = home.standardizedFileURL.path
+        guard path != homePath,
+              !Self.isGoModuleCache(path: path),
+              !ProjectLocator.isAutomaticallyExcluded(path: path, homePath: homePath),
+              !Self.containsPrunedComponent(path: path),
+              PathSafety.isDirectory(standardized)
+        else { return false }
+        return (try? standardized.resourceValues(forKeys: [.isPackageKey]).isPackage) != true
     }
 
-    private func reportProject(_ url: URL, report: (ProjectSearchEvent) -> Void) throws -> Bool {
+    private static func isGoModuleCache(path: String) -> Bool {
+        path.contains("/pkg/mod/") || path.hasSuffix("/pkg/mod")
+    }
+
+    private static func containsPrunedComponent(path: String) -> Bool {
+        var cursor = path.startIndex
+        while cursor < path.endIndex {
+            let nextSlash = path[cursor...].firstIndex(of: "/") ?? path.endIndex
+            let component = path[cursor..<nextSlash]
+            if !component.isEmpty && pruned.contains(String(component)) {
+                return true
+            }
+            cursor = nextSlash < path.endIndex ? path.index(after: nextSlash) : path.endIndex
+        }
+        return false
+    }
+
+    private func reportProject(
+        _ url: URL,
+        isCancelled: () -> Bool = { Task.isCancelled },
+        report: (ProjectSearchEvent) -> Void
+    ) throws -> Bool {
         guard allowed(url) else { return false }
         let repository = GitRepository.at(url)
-        let hasMarker = repository != nil || Self.manifests.contains { name in
-            let marker = url.appendingPathComponent(name)
-            return !PathSafety.hasSymbolicLink(in: marker) &&
-                (try? marker.resourceValues(forKeys: [.isRegularFileKey]).isRegularFile) == true
+        let hasMarker: Bool
+        if repository != nil {
+            hasMarker = true
+        } else if let listing = try? FastFilesystem.listDirectory(atPath: url.standardizedFileURL.path) {
+            hasMarker = listing.entries.contains { $0.kind == .regularFile && Self.manifests.contains($0.name) }
+        } else {
+            hasMarker = false
         }
         guard hasMarker else { return false }
         report(.project(url.standardizedFileURL, repository: repository != nil, worktree: repository?.isLinkedWorktree == true))
         if let repository {
             for checkout in (try? repository.registeredWorktrees()) ?? [] {
-                try Task.checkCancellation()
+                if isCancelled() { throw CancellationError() }
                 guard allowed(checkout), let linked = GitRepository.at(checkout),
                       linked.commonDirectory.path == repository.commonDirectory.path else { continue }
                 report(.project(checkout.standardizedFileURL, repository: true, worktree: linked.isLinkedWorktree))
@@ -125,64 +159,195 @@ struct ProjectSuggestions: Sendable {
         return true
     }
 
-    private func searchFolders(report: (ProjectSearchEvent) -> Void) throws {
+    private struct FolderStepResult: Sendable {
+        var events: [ProjectSearchEvent] = []
+        var nextFolders: [URL] = []
+        var cancelled = false
+    }
+
+    private func inspectFolder(
+        _ folder: URL,
+        homePath: String,
+        isCancelled: () -> Bool
+    ) -> FolderStepResult {
+        var result = FolderStepResult()
+        if isCancelled() {
+            result.cancelled = true
+            return result
+        }
+        let folderPath = folder.standardizedFileURL.path
+        let listing: FastDirectoryListing
+        do {
+            listing = try FastFilesystem.listDirectory(atPath: folderPath)
+        } catch {
+            result.events.append(.foldersUnavailable)
+            return result
+        }
+
+        var hasDotGit = false
+        var hasHeadFile = false
+        var hasObjectsDir = false
+        var hasManifest = false
+        for entry in listing.entries {
+            if entry.name == ".git" && (entry.kind == .directory || entry.kind == .regularFile) {
+                hasDotGit = true
+            } else if entry.name == "HEAD" && entry.kind == .regularFile {
+                hasHeadFile = true
+            } else if entry.name == "objects" && entry.kind == .directory {
+                hasObjectsDir = true
+            }
+            if entry.kind == .regularFile && Self.manifests.contains(entry.name) {
+                hasManifest = true
+            }
+        }
+
+        let repository: GitRepository? = (hasDotGit || (hasHeadFile && hasObjectsDir))
+            ? GitRepository.at(folder)
+            : nil
+        if repository != nil || hasManifest {
+            result.events.append(.project(folder.standardizedFileURL, repository: repository != nil, worktree: repository?.isLinkedWorktree == true))
+            if let repository {
+                for checkout in (try? repository.registeredWorktrees()) ?? [] {
+                    if isCancelled() {
+                        result.cancelled = true
+                        return result
+                    }
+                    guard allowed(checkout), let linked = GitRepository.at(checkout),
+                          linked.commonDirectory.path == repository.commonDirectory.path else { continue }
+                    result.events.append(.project(checkout.standardizedFileURL, repository: true, worktree: linked.isLinkedWorktree))
+                }
+            }
+            return result
+        }
+
+        let failed = listing.errors > 0
+        var children = Set<String>()
+        let prefix = folderPath == "/" ? "/" : folderPath + "/"
+
+        for entry in listing.entries {
+            if isCancelled() {
+                result.cancelled = true
+                return result
+            }
+            guard !entry.name.hasPrefix(".") else { continue }
+            guard entry.kind == .directory || entry.kind == .symbolicLink else { continue }
+            let childPath = prefix + entry.name
+            children.insert(childPath)
+            guard entry.kind == .directory else { continue }
+            guard !Self.pruned.contains(entry.name),
+                  !Self.isGoModuleCache(path: childPath),
+                  !ProjectLocator.isAutomaticallyExcluded(path: childPath, homePath: homePath),
+                  !ContentKind.isPackageDirectory(name: entry.name, hasBundleBit: entry.hasBundleBit)
+            else { continue }
+            result.nextFolders.append(URL(fileURLWithPath: childPath, isDirectory: true))
+        }
+
+        if failed { result.events.append(.foldersUnavailable) }
+        result.events.append(.container(folder, children: children, readable: !failed))
+        return result
+    }
+
+    private func searchFolders(
+        isCancelled: @escaping @Sendable () -> Bool,
+        report: (ProjectSearchEvent) -> Void
+    ) throws {
+        let homeStandardized = home.standardizedFileURL
+        let homePath = homeStandardized.path
         let roots: [URL]
         do {
-            roots = try FileManager.default.contentsOfDirectory(
-                at: home, includingPropertiesForKeys: [.isDirectoryKey],
-                options: [.skipsHiddenFiles]
-            ).filter { allowed($0) }.sorted {
+            guard PathSafety.isDirectory(homeStandardized) else {
+                report(.foldersUnavailable)
+                return
+            }
+            let listing = try FastFilesystem.listDirectory(atPath: homePath)
+            let prefix = homePath == "/" ? "/" : homePath + "/"
+            var found: [URL] = []
+            for entry in listing.entries {
+                guard !entry.name.hasPrefix("."), entry.kind == .directory else { continue }
+                let childPath = prefix + entry.name
+                guard !Self.pruned.contains(entry.name),
+                      !Self.isGoModuleCache(path: childPath),
+                      !ProjectLocator.isAutomaticallyExcluded(path: childPath, homePath: homePath),
+                      !ContentKind.isPackageDirectory(name: entry.name, hasBundleBit: entry.hasBundleBit)
+                else { continue }
+                found.append(URL(fileURLWithPath: childPath, isDirectory: true))
+            }
+            roots = found.sorted {
                 let left = Self.isContainerName($0.lastPathComponent)
                 let right = Self.isContainerName($1.lastPathComponent)
                 return left != right ? left : $0.path < $1.path
             }
-        } catch { report(.foldersUnavailable); return }
+        } catch {
+            report(.foldersUnavailable)
+            return
+        }
 
         // Breadth first: inspect every shallow folder before exploring deeper.
         // A recognized project already covers everything below it in the real scan.
+        let cores = min(8, max(2, ProcessInfo.processInfo.activeProcessorCount))
         var level = roots
         while !level.isEmpty {
+            if isCancelled() { throw CancellationError() }
             var next: [URL] = []
-            for folder in level {
-                try Task.checkCancellation()
-                if try reportProject(folder, report: report) { continue }
-                var failed = false
-                guard let entries = FileManager.default.enumerator(
-                    at: folder, includingPropertiesForKeys: [.isDirectoryKey, .isSymbolicLinkKey],
-                    options: [.skipsSubdirectoryDescendants, .skipsPackageDescendants],
-                    errorHandler: { _, _ in failed = true; return true }
-                ) else { report(.foldersUnavailable); continue }
-                var children = Set<String>()
-                while let child = entries.nextObject() as? URL {
-                    try Task.checkCancellation()
-                    guard !child.lastPathComponent.hasPrefix(".") else { continue }
-                    let values = try? child.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
-                    if values?.isDirectory == true || values?.isSymbolicLink == true {
-                        children.insert(child.standardizedFileURL.path)
-                    }
-                    if values == nil { failed = true }
-                    guard let values,
-                          values.isDirectory == true, values.isSymbolicLink != true,
-                          allowed(child) else { continue }
-                    next.append(child)
+
+            if level.count <= 2 {
+                for folder in level {
+                    if isCancelled() { throw CancellationError() }
+                    let step = inspectFolder(folder, homePath: homePath, isCancelled: isCancelled)
+                    if step.cancelled { throw CancellationError() }
+                    for event in step.events { report(event) }
+                    next.append(contentsOf: step.nextFolders)
                 }
-                if failed { report(.foldersUnavailable) }
-                report(.container(folder, children: children, readable: !failed))
+            } else {
+                let results = UnsafeMutableBufferPointer<FolderStepResult?>.allocate(capacity: level.count)
+                results.initialize(repeating: nil)
+                defer {
+                    results.deinitialize()
+                    results.deallocate()
+                }
+                let lock = NSLock()
+                var nextIdx = 0
+                let currentLevel = level
+                let workers = min(cores, currentLevel.count)
+                DispatchQueue.concurrentPerform(iterations: workers) { _ in
+                    while true {
+                        if isCancelled() { return }
+                        lock.lock()
+                        let idx = nextIdx
+                        if idx >= currentLevel.count {
+                            lock.unlock()
+                            return
+                        }
+                        nextIdx += 1
+                        lock.unlock()
+                        results[idx] = inspectFolder(currentLevel[idx], homePath: homePath, isCancelled: isCancelled)
+                    }
+                }
+                if isCancelled() { throw CancellationError() }
+                for idx in currentLevel.indices {
+                    guard let step = results[idx] else { continue }
+                    if step.cancelled { throw CancellationError() }
+                    for event in step.events { report(event) }
+                    next.append(contentsOf: step.nextFolders)
+                }
             }
             level = next
         }
     }
 
-    private func searchIndex(report: (ProjectSearchEvent) -> Void) throws {
+    private func searchIndex(
+        isCancelled: @escaping @Sendable () -> Bool,
+        report: (ProjectSearchEvent) -> Void
+    ) throws {
         do {
             var seen = Set<URL>()
             for path in try locator.indexedPaths(home) {
-                try Task.checkCancellation()
+                if isCancelled() { throw CancellationError() }
                 var folder = URL(fileURLWithPath: path).deletingLastPathComponent().standardizedFileURL
                 // Spotlight can return .git/HEAD as well as the .git directory.
                 if folder.lastPathComponent == ".git" { folder.deleteLastPathComponent() }
                 guard seen.insert(folder).inserted else { continue }
-                _ = try reportProject(folder, report: report)
+                _ = try reportProject(folder, isCancelled: isCancelled, report: report)
             }
         } catch is CancellationError { throw CancellationError() }
         catch { report(.indexUnavailable) }

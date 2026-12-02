@@ -57,6 +57,22 @@ public struct InteractiveCleanup: Sendable {
     }
   }
 
+  private func inspectLocation(_ artifact: Artifact, cancelled: () -> Bool) throws -> ArtifactStamp {
+    do {
+      if cancelled() { throw CancellationError() }
+      try validator.validate(artifact)
+      if !artifact.kind.isKnownContainerArtifact {
+        try HostCommand.refuseTracked(artifact, cancelled: cancelled)
+      }
+      return try ArtifactFilesystem.snapshot(
+        artifact, quietInterval: 0, now: Date(),
+        cancelled: cancelled, validatedKnownContainer: artifact.kind.isKnownContainerArtifact,
+        allowingContentChanges: true, rootOnly: true)
+    } catch is CancellationError { throw CancellationError() } catch {
+      throw AgentServiceError.refused("\(artifact.path): \(error.localizedDescription)")
+    }
+  }
+
   public func prepare(_ artifacts: [Artifact], allowingActiveOutput: Bool = false, cancelled: () -> Bool = { false }) throws
     -> InteractiveCleanupPlan
   {
@@ -75,7 +91,7 @@ public struct InteractiveCleanup: Sendable {
     if allowingActiveOutput {
       // The app already has an explicit destructive confirmation. Do not make
       // that confirmation wait for a recursive walk of a potentially enormous
-      // dependency tree; the full inspection runs after Delete is pressed.
+      // dependency tree; the fast C preflight runs after Delete is pressed.
       var snapshots: [String: ArtifactStamp] = [:]
       for artifact in artifacts {
         if cancelled() { throw CancellationError() }
@@ -127,22 +143,25 @@ public struct InteractiveCleanup: Sendable {
         if plan.allowsActiveOutput {
           // Fast interactive plans are validated independently. One unavailable
           // artifact must not prevent reclaiming the other selected artifacts.
+          // Location/marker/Git checks are O(1), followed by multi-threaded C
+          // preflight (nested VCS/mounts/depth) and parallel no-follow deletion.
           for artifact in plan.artifacts {
             guard Date() < plan.expiresAt else {
               failures[artifact.id] = "Cleanup review expired. Review the folders again."
               continue
             }
             do {
-              let current = try inspect(
-                artifact, allowingActiveOutput: true, cancelled: cancelled)
+              let current = try inspectLocation(artifact, cancelled: cancelled)
               guard let reviewed = plan.snapshots[artifact.id],
                 reviewed.matchesLocation(current) else {
                 throw AgentServiceError.refused(
                   "Build output location or project marker changed after review.")
               }
-              bytes += try ArtifactFilesystem.removeActive(
+              bytes += try ArtifactFilesystem.removeActiveFast(
                 artifact, stamp: current, cancelled: cancelled)
               removed.insert(artifact.id)
+            } catch is CancellationError {
+              throw CancellationError()
             } catch {
               failures[artifact.id] = error.localizedDescription
             }
