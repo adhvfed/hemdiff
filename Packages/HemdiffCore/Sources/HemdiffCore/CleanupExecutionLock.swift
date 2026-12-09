@@ -20,17 +20,32 @@ public enum CleanupExecutionLock {
       throw AgentServiceError.refused("Cleanup coordination directory contains a symbolic link")
     }
     let path = PathSafety.physicalSystemPath(url).path
-    let directoryFD = path.withCString { hmd_private_directory($0) }
+    var failure: Int32 = 0
+    let directoryFD = path.withCString { path -> Int32 in
+      let fd = hmd_private_directory(path)
+      failure = errno
+      return fd
+    }
     guard directoryFD >= 0 else {
+      if isOutOfSpace(failure) { return try work() }
       throw AgentServiceError.refused("Cannot open private cleanup coordination directory")
     }
     let directory = DirectoryDescriptor(ownedFD: directoryFD)
     let lockFD = hmd_lock(directory.fd)
+    failure = errno
     guard lockFD >= 0 else {
+      if isOutOfSpace(failure) { return try work() }
       throw AgentServiceError.refused(
         "Another Hemdiff cleanup is running, or the coordination lock is insecure")
     }
     defer { _ = hmd_close(lockFD) }
     return try work()
+  }
+
+  /// On a full disk the lock folder or the lock file cannot be created. A lock that does
+  /// not exist is held by nobody, and a cleanup is the way out of a full disk, so the work
+  /// runs without the lock.
+  private static func isOutOfSpace(_ code: Int32) -> Bool {
+    code == ENOSPC || code == EDQUOT
   }
 }
