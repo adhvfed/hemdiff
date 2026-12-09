@@ -75,7 +75,7 @@ final class WorktreeInspectorTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: tree.appendingPathComponent("untracked.txt").path))
     }
 
-    func testIgnoredFilesDoNotKeepTheWorktreeAndAreRemovedWithIt() async throws {
+    func testBuildOutputThatGitIgnoresDoesNotKeepTheWorktreeAndIsRemovedWithIt() async throws {
         let fixture = try await WorktreeFixture()
         defer { fixture.remove() }
         let tree = try await fixture.worktree("ignored", branch: "ignored")
@@ -88,6 +88,71 @@ final class WorktreeInspectorTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(listed.allocatedBytes, 64 * 1_024)
         _ = try await inspector.remove(listed).get()
         XCTAssertFalse(FileManager.default.fileExists(atPath: tree.path))
+    }
+
+    func testAnIgnoredFileThatOnlyThisWorktreeHasKeepsIt() async throws {
+        let fixture = try await WorktreeFixture()
+        defer { fixture.remove() }
+        try fixture.ignore(".env\nkeys/\n*.tsbuildinfo\n")
+        let tree = try await fixture.worktree("secrets", branch: "secrets")
+        try Data("TOKEN=only-here\n".utf8).write(to: tree.appendingPathComponent(".env"))
+        try FileManager.default.createDirectory(at: tree.appendingPathComponent("keys"), withIntermediateDirectories: true)
+        try Data("key\n".utf8).write(to: tree.appendingPathComponent("keys/signing.pem"))
+        try Data("{}\n".utf8).write(to: tree.appendingPathComponent("tsconfig.tsbuildinfo"))
+
+        let listed = try await only(tree, from: inspector.worktrees(seeds: [fixture.main]))
+        XCTAssertEqual(listed.verdict, .kept(.ignoredFiles([".env", "keys/"])))
+        XCTAssertEqual(listed.verdict.summary, "Has files Git ignores: .env, keys/")
+        let result = await inspector.remove(listed)
+        XCTAssertEqual(result, .failure(.kept(.ignoredFiles([".env", "keys/"]))))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tree.appendingPathComponent(".env").path))
+    }
+
+    func testAnIgnoredFileCopiedFromTheMainCheckoutDoesNotKeepTheWorktree() async throws {
+        let fixture = try await WorktreeFixture()
+        defer { fixture.remove() }
+        try fixture.ignore(".env\n")
+        let tree = try await fixture.worktree("copied", branch: "copied")
+        try Data("TOKEN=shared\n".utf8).write(to: fixture.main.appendingPathComponent(".env"))
+        try Data("TOKEN=shared\n".utf8).write(to: tree.appendingPathComponent(".env"))
+
+        let listed = try await only(tree, from: inspector.worktrees(seeds: [fixture.main]))
+        XCTAssertEqual(listed.verdict, .removable(.merged))
+
+        try Data("TOKEN=changed-here\n".utf8).write(to: tree.appendingPathComponent(".env"))
+        let result = await inspector.remove(listed)
+        XCTAssertEqual(result, .failure(.kept(.ignoredFiles([".env"]))))
+    }
+
+    func testAWorktreeThatARunningProgramWorksInIsKept() async throws {
+        let fixture = try await WorktreeFixture()
+        defer { fixture.remove() }
+        let tree = try await fixture.worktree("busy", branch: "busy")
+        let folder = tree.appendingPathComponent("src")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let program = Process()
+        program.executableURL = URL(fileURLWithPath: "/bin/sleep")
+        program.arguments = ["60"]
+        program.currentDirectoryURL = folder
+        try program.run()
+        defer { program.terminate() }
+
+        let listed = try await only(tree, from: inspector.worktrees(seeds: [fixture.main]))
+        XCTAssertEqual(listed.verdict, .kept(.inUse))
+        let result = await inspector.remove(listed)
+        XCTAssertEqual(result, .failure(.kept(.inUse)))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: tree.path))
+    }
+
+    func testAChangeThatGitStatusIsToldToSkipKeepsTheWorktree() async throws {
+        let fixture = try await WorktreeFixture()
+        defer { fixture.remove() }
+        let tree = try await fixture.worktree("hidden", branch: "hidden")
+        try await fixture.git(["-C", tree.path, "update-index", "--assume-unchanged", "README"])
+        try Data("a local edit\n".utf8).write(to: tree.appendingPathComponent("README"))
+
+        let listed = try await only(tree, from: inspector.worktrees(seeds: [fixture.main]))
+        XCTAssertEqual(listed.verdict, .kept(.hiddenFromStatus))
     }
 
     func testRecentlyUsedWorktreeIsKept() async throws {
@@ -300,5 +365,39 @@ private final class WorktreeFixture: @unchecked Sendable {
         }
     }
 
+    /// Ignores more paths in every worktree, without a commit.
+    func ignore(_ patterns: String) throws {
+        try Data(patterns.utf8).write(to: main.appendingPathComponent(".git/info/exclude"))
+    }
+
     func remove() { try? FileManager.default.removeItem(at: url) }
+}
+
+final class WorktreeCleanupTests: XCTestCase {
+    @MainActor
+    func testStopKeepsTheWorktreesThatWereNotRemovedYet() async throws {
+        let fixture = try await WorktreeFixture()
+        defer { fixture.remove() }
+        let inspector = WorktreeInspector(now: { Date().addingTimeInterval(3 * 24 * 60 * 60) })
+        let first = try await fixture.worktree("first", branch: "first")
+        let second = try await fixture.worktree("second", branch: "second")
+        let listed = await inspector.worktrees(seeds: [fixture.main])
+        XCTAssertEqual(listed.map(\.path), [first.path, second.path])
+        let app = try ModelFixture()
+        defer { app.remove() }
+        let model = app.model(worktreeInspector: inspector)
+
+        async let cleanup: Void = model.delete(nil, worktrees: listed)
+        while model.run?.currentPath != first.path, model.run?.phase != .finished {
+            try await Task.sleep(for: .milliseconds(1))
+        }
+        model.stopCleanup()
+        await cleanup
+
+        let run = try XCTUnwrap(model.run)
+        XCTAssertTrue(run.wasStopped)
+        XCTAssertEqual(run.removedCount, 1)
+        XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: second.path))
+    }
 }

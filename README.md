@@ -54,11 +54,21 @@ does not open within two seconds, the scan skips it and goes on.
 ### Git worktrees
 
 Hemdiff lists the linked worktrees of the repositories it finds, with their
-size. A worktree is offered for removal only when it has no uncommitted
-changes, every commit is in the default branch or on a remote, it is not
-locked, and nothing in it was written in the last two days. Every other
-worktree is shown with the reason it stays. Removal runs `git worktree remove`
-without `--force`, after a fresh check, so Git has the last word.
+size. A worktree is offered for removal only when all of this is true:
+
+- It has no uncommitted changes, and no file is marked to hide its changes from
+  `git status`.
+- Every commit is in the default branch or on a remote.
+- Every file that Git ignores can be created again. Build output such as
+  `node_modules` or `dist` counts as that. So does a file with the same content
+  in the main checkout, such as a copied `.env`. Any other ignored file keeps
+  the worktree.
+- It is not locked, no running program has its working folder in it, and Git
+  did not touch it in the last two days.
+
+Every other worktree is shown with the reason it stays. Removal runs
+`git worktree remove` without `--force`, after a fresh check, so Git has the
+last word.
 
 ### Deleting
 
@@ -67,7 +77,7 @@ shows the exact folders first. Before it deletes anything, Hemdiff checks the
 folder identity, project marker, Git index and subtree safety again. Links are
 never followed, and Git repositories and mount points found inside a folder are
 kept. While a cleanup runs you see the freed bytes and the current folder, and
-**Stop** ends it after the current folder. When it is done, the bar shows how
+**Stop** ends it at the next file, or before the next worktree. When it is done, the bar shows how
 much was freed and lists every folder that failed with the reason. Stop running
 builds and dev servers first. Deletion is permanent.
 

@@ -71,6 +71,7 @@ final class AppModel: ObservableObject {
     private let snapshotStore: SnapshotStore
     private let cleanup: InteractiveCleanup
     private let worktreeInspector: WorktreeInspector
+    private var isStopRequested = false
     private let homeDirectory: URL
     private let defaults: UserDefaults
 
@@ -464,6 +465,7 @@ final class AppModel: ObservableObject {
         )
         current.freeBytesBefore = volume?.availableBytes
         run = current
+        isStopRequested = false
 
         // A scan that started before the delete would publish folders that are gone.
         await pauseInventoryWork()
@@ -490,6 +492,10 @@ final class AppModel: ObservableObject {
 
         if !current.wasStopped {
             for worktree in confirmedWorktrees {
+                if isStopRequested {
+                    current.wasStopped = true
+                    break
+                }
                 current.currentPath = worktree.path
                 run = current
                 switch await worktreeInspector.remove(worktree) {
@@ -561,8 +567,10 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Stops the cleanup at the next file. Folders that are already gone stay gone.
+    /// Stops the cleanup at the next file, and before the next worktree. A worktree
+    /// that Git is already removing is removed to the end. What is gone stays gone.
     func stopCleanup() {
+        isStopRequested = true
         cleanupWorker?.cancel()
     }
 

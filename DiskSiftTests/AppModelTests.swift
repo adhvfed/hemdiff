@@ -262,12 +262,14 @@ final class ModelFixture {
     func model(locator: ProjectLocator = ProjectLocator(indexedPaths: { _ in [] }),
                indexDirectory: URL? = nil,
                fileOperations: FileOperations = FileOperations(),
+               worktreeInspector: WorktreeInspector = WorktreeInspector(),
                startsAutomatically: Bool = false) -> AppModel {
         var scanner = ArtifactScanner(locator: locator)
         if let indexDirectory { scanner.indexDirectory = indexDirectory }
         return AppModel(scanner: scanner,
                  snapshotStore: store, cleanup: InteractiveCleanup(quietInterval: 0),
                  fileOperations: fileOperations,
+                 worktreeInspector: worktreeInspector,
                  homeDirectory: url, defaults: defaults, startsAutomatically: startsAutomatically)
     }
 
