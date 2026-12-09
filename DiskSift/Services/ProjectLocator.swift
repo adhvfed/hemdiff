@@ -435,6 +435,19 @@ struct ProjectLocator: Sendable {
         return nil
     }
 
+    /// True when the path runs through a `go/pkg/mod` folder, the Go module
+    /// cache. Its folders are downloaded dependencies, not projects, and Go makes
+    /// them read-only, so build folders found there cannot be cleaned.
+    static func isInGoModuleCache(_ path: Substring) -> Bool {
+        let components = path.split(separator: "/")
+        guard components.count >= 3 else { return false }
+        for index in 2..<components.count
+        where components[index - 2] == "go" && components[index - 1] == "pkg" && components[index] == "mod" {
+            return true
+        }
+        return false
+    }
+
     static func isAutomaticallyExcluded(
         _ url: URL,
         home: URL,
@@ -473,6 +486,7 @@ struct ProjectLocator: Sendable {
         if relativeSlice.isEmpty {
             return allowingArtifactKind != nil
         }
+        if isInGoModuleCache(relativeSlice) { return true }
 
         var isFirst = true
         var lastComponent: Substring = ""
@@ -524,6 +538,7 @@ struct ProjectLocator: Sendable {
         if relativeSlice.isEmpty {
             return allowingArtifactKind != nil
         }
+        if isInGoModuleCache(relativeSlice) { return true }
 
         var lastComponent: Substring = ""
         var prevExcluded = false
@@ -908,6 +923,11 @@ struct ProjectLocator: Sendable {
                                     scopeRoot: standardizedScope
                                 )
                             )
+                            continue
+                        }
+
+                        if name == "mod" && work.name == "pkg"
+                            && Self.lastPathComponent(of: work.parentPath) == "go" {
                             continue
                         }
 

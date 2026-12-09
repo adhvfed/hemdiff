@@ -75,6 +75,37 @@ final class ProjectLocatorTests: XCTestCase {
         XCTAssertEqual(app.scopeRoot.path, standardHome)
     }
 
+    func testDiscoverySkipsBuildFoldersInsideGoModuleCache() throws {
+        let fixture = try TemporaryDirectory()
+        defer { fixture.remove() }
+        let home = fixture.url
+        let dependency = home.appendingPathComponent(
+            "go/pkg/mod/github.com/example/plugin@v1.0.0/extensions/goland")
+        let project = home.appendingPathComponent("Projects/app")
+        for folder in [dependency, project] {
+            try FileManager.default.createDirectory(
+                at: folder.appendingPathComponent("build"), withIntermediateDirectories: true)
+            try Data("plugins {}".utf8).write(to: folder.appendingPathComponent("build.gradle"))
+        }
+        let markerPaths = [dependency, project].map { $0.appendingPathComponent("build.gradle").path }
+        let locator = ProjectLocator(indexedPaths: { _ in markerPaths })
+
+        for configuration in [
+            ScanConfiguration(automaticDiscoveryRoot: home, explicitRoots: []),
+            ScanConfiguration(automaticDiscoveryRoot: nil, explicitRoots: [home]),
+            ScanConfiguration(automaticDiscoveryRoot: nil, explicitRoots: [home.appendingPathComponent("go/pkg")]),
+        ] {
+            let gradleProjects = try locator.locate(configuration: configuration).markers
+                .filter { $0.kind == .gradleBuild }
+                .map { $0.projectURL.standardizedFileURL.path }
+            let expected = configuration.explicitRoots.first?.lastPathComponent == "pkg"
+                ? [] : [project.standardizedFileURL.path]
+            XCTAssertEqual(gradleProjects, expected, "\(configuration)")
+        }
+        XCTAssertTrue(ProjectLocator.isAutomaticallyExcluded(
+            dependency.appendingPathComponent("build.gradle"), home: home))
+    }
+
     func testAutomaticDiscoveryExcludesPrivacyManagedHomeFolders() {
         let home = URL(fileURLWithPath: "/Users/example", isDirectory: true)
 

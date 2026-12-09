@@ -42,7 +42,9 @@ offered on its own, never the cache folder itself, and only when it is at least
 | Gradle | `.gradle/caches`, `.gradle/wrapper/dists` |
 
 Terraform state, backend metadata and lockfiles are kept. Folders with custom
-names such as `cache` or `dist` are never offered automatically.
+names such as `cache` or `dist` are never offered automatically. Build folders
+inside the Go module cache (`go/pkg/mod`) are downloaded dependencies and are
+never offered.
 
 Cleanup reviews the cached list inline, then checks the folder identity, project
 marker, Git index, and subtree safety before deleting, without keeping an
