@@ -157,9 +157,12 @@ struct ArtifactRow: View {
     }
 
     private var detail: String {
-        var parts = [artifact.kind.isKnownContainerArtifact ? artifact.kind.title : artifact.kind.family]
-        if let date = artifact.lastUsedAt { parts.append("used \(date.agoText)") }
-        return parts.joined(separator: " · ")
+        let used = artifact.lastUsedAt.map { "used \($0.agoText)" }
+        // A cache card already says which tool it is, so its rows only say when they were used.
+        if artifact.kind.isKnownContainerArtifact {
+            return used.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? artifact.kind.title
+        }
+        return [artifact.kind.family, used].compactMap { $0 }.joined(separator: " · ")
     }
 }
 
@@ -192,23 +195,8 @@ struct WorktreeRow: View {
     }
 
     private var detail: String {
-        var parts = [worktree.verdict.text]
+        var parts = [worktree.isRemovable ? worktree.verdict.summary : "Stays: " + worktree.verdict.summary]
         if worktree.isRemovable, let date = worktree.lastUsedAt { parts.append("used \(date.agoText)") }
         return parts.joined(separator: " · ")
-    }
-}
-
-extension WorktreeVerdict {
-    /// Why a worktree can go, or why it stays.
-    var text: String {
-        switch self {
-        case .removable(.merged): "Merged into the main branch"
-        case .removable(.pushed): "Clean, and every commit is on the remote"
-        case .kept(.uncommittedChanges(let count)): "Kept: \(count) uncommitted \(count == 1 ? "change" : "changes")"
-        case .kept(.unpushedCommits(let count)): "Kept: \(count) \(count == 1 ? "commit" : "commits") only on this Mac"
-        case .kept(.usedRecently): "Kept: used in the last two days"
-        case .kept(.locked): "Kept: locked in Git"
-        case .kept(.unreadable(let reason)): "Kept: \(reason)"
-        }
     }
 }

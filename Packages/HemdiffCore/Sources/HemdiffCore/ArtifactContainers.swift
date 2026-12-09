@@ -43,8 +43,10 @@ public enum ArtifactContainers {
         let children: KnownContainer.Children
     }
 
-    // Paths are relative to the home folder. The Go module cache (~/go/pkg/mod)
-    // is left out: its folders are read-only, and the remover cannot delete them.
+    // Paths are relative to the home folder.
+    //
+    // ~/.cargo/git/checkouts is left out. Every folder in it is a Git checkout, and
+    // the remover keeps Git repositories, so deleting it would free nothing.
     private static let entries: [Entry] = [
         Entry(kind: .xcodeDerivedData, path: "Library/Developer/Xcode/DerivedData",
               label: "Xcode DerivedData", children: .each),
@@ -63,7 +65,8 @@ public enum ArtifactContainers {
         Entry(kind: .packageCache, path: ".cargo/registry", label: "Cargo registry",
               children: .named(["cache", "src"])),
         Entry(kind: .packageCache, path: ".cargo/git", label: "Cargo Git dependencies",
-              children: .named(["db", "checkouts"])),
+              children: .named(["db"])),
+        Entry(kind: .packageCache, path: "go/pkg", label: "Go modules", children: .named(["mod"])),
         Entry(kind: .packageCache, path: ".npm", label: "npm",
               children: .named(["_cacache", "_npx", "_logs"])),
         Entry(kind: .packageCache, path: ".bun/install", label: "Bun", children: .named(["cache"])),

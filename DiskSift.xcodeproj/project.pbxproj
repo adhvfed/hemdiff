@@ -40,6 +40,7 @@
 		82CF4869FB4FB1ACFFC29C63 /* CleanupRun.swift in Sources */ = {isa = PBXBuildFile; fileRef = 711A8D1ACBDC11539CCE35F6 /* CleanupRun.swift */; };
 		8C3B68B56E63F28CC5C1E9A1 /* CleanupList.swift in Sources */ = {isa = PBXBuildFile; fileRef = E4514F9100EBBBF28113F15A /* CleanupList.swift */; };
 		9244F7385079DF1AE594EBB4 /* SetupWizard.swift in Sources */ = {isa = PBXBuildFile; fileRef = E064EAE369876CFE1B053B06 /* SetupWizard.swift */; };
+		9250FD7E01FDC8D80083DFA1 /* WorktreeInspectorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = DB0B827F00F39AE1E64F8E97 /* WorktreeInspectorTests.swift */; };
 		936618E93D9EAE41A31A4CE9 /* ArtifactRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA0284845B1AECA635DAB190 /* ArtifactRow.swift */; };
 		9480D06BC464EB458D9B4C46 /* ArtifactScannerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18F012DA0114BDD88AC00A52 /* ArtifactScannerTests.swift */; };
 		9CBDC9D872369DDC5F656273 /* FileReviewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 373FB5B8014253444628BABB /* FileReviewModel.swift */; };
@@ -53,6 +54,7 @@
 		BD16EA0BFBE64F9548BBF578 /* ProjectSuggestionSelectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2154378CBB69224370014C43 /* ProjectSuggestionSelectionTests.swift */; };
 		C547F08A723417978EE1883C /* SetupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A4C211DCE0D8C73A8712F56 /* SetupTests.swift */; };
 		C8516DFBCF033EB2F8DAD152 /* MenuBarController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5794AE8D13B55C7994B2F800 /* MenuBarController.swift */; };
+		C94306FD398C5765BE837EB6 /* GitCommand.swift in Sources */ = {isa = PBXBuildFile; fileRef = A731E55B18D1AC8A34BF78E5 /* GitCommand.swift */; };
 		CDD32EA7C1A07A5D7B100249 /* ProjectSuggestions.swift in Sources */ = {isa = PBXBuildFile; fileRef = 50017B0DB86D22AA4CE08F66 /* ProjectSuggestions.swift */; };
 		D76502E8DBCAB4C46CE4F8E1 /* ProjectLocatorTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 09567CF2717EE9D6E01B1478 /* ProjectLocatorTests.swift */; };
 		D8ED1354C1923C787A6FE890 /* AppPaths.swift in Sources */ = {isa = PBXBuildFile; fileRef = 98A338E3559190C8F6956226 /* AppPaths.swift */; };
@@ -119,11 +121,13 @@
 		9C8AC13B034FC5393560317B /* ContentIndex.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ContentIndex.swift; sourceTree = "<group>"; };
 		9C91A3B83243982BA3818E67 /* Hemdiff.app */ = {isa = PBXFileReference; explicitFileType = wrapper.application; includeInIndex = 0; path = Hemdiff.app; sourceTree = BUILT_PRODUCTS_DIR; };
 		A339126A0F51E4A47F869F6F /* ProjectSuggestionSelection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectSuggestionSelection.swift; sourceTree = "<group>"; };
+		A731E55B18D1AC8A34BF78E5 /* GitCommand.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitCommand.swift; sourceTree = "<group>"; };
 		B39D6608BBBDDC0175033CFA /* CleanupView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CleanupView.swift; sourceTree = "<group>"; };
 		BABE629CB9AF63A00D4CFA86 /* FileReviewModelTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileReviewModelTests.swift; sourceTree = "<group>"; };
 		BED88FB30A53D0D3A770BBFE /* GitWorktreeTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitWorktreeTests.swift; sourceTree = "<group>"; };
 		CC57B041B831E786C853C5E9 /* FilesView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FilesView.swift; sourceTree = "<group>"; };
 		D39CC7FF09334A337238D52A /* MediaPreview.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MediaPreview.swift; sourceTree = "<group>"; };
+		DB0B827F00F39AE1E64F8E97 /* WorktreeInspectorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = WorktreeInspectorTests.swift; sourceTree = "<group>"; };
 		E064EAE369876CFE1B053B06 /* SetupWizard.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SetupWizard.swift; sourceTree = "<group>"; };
 		E4514F9100EBBBF28113F15A /* CleanupList.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CleanupList.swift; sourceTree = "<group>"; };
 		E5829470B209EF8B9E786FFE /* ArtifactRulesTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArtifactRulesTests.swift; sourceTree = "<group>"; };
@@ -221,6 +225,7 @@
 				4CA0E4A675AD75787A15990B /* ScanProcessTests.swift */,
 				1A4C211DCE0D8C73A8712F56 /* SetupTests.swift */,
 				E8BFF2AA42CF3BD51D0BAD36 /* SnapshotStoreTests.swift */,
+				DB0B827F00F39AE1E64F8E97 /* WorktreeInspectorTests.swift */,
 			);
 			path = DiskSiftTests;
 			sourceTree = "<group>";
@@ -233,6 +238,7 @@
 				9C8AC13B034FC5393560317B /* ContentIndex.swift */,
 				3E81775606F72D2842244F8A /* FileGitProtection.swift */,
 				613DB89808CB2584FB359151 /* FileOperations.swift */,
+				A731E55B18D1AC8A34BF78E5 /* GitCommand.swift */,
 				97FF593F67F3568BA342CEE2 /* GitRepository.swift */,
 				649880903AC932A26F73CF32 /* ProjectLocator.swift */,
 				50017B0DB86D22AA4CE08F66 /* ProjectSuggestions.swift */,
@@ -423,6 +429,7 @@
 				E3FDDFB2D693173339D1BFDD /* ScanProcessTests.swift in Sources */,
 				C547F08A723417978EE1883C /* SetupTests.swift in Sources */,
 				22112AACEF17C29F0531E235 /* SnapshotStoreTests.swift in Sources */,
+				9250FD7E01FDC8D80083DFA1 /* WorktreeInspectorTests.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;
 		};
@@ -447,6 +454,7 @@
 				9CBDC9D872369DDC5F656273 /* FileReviewModel.swift in Sources */,
 				DF368F90E04C57D2AA7BD6E4 /* FilesView.swift in Sources */,
 				376DBE063CBAA8BDD43EBE3C /* FindProjectsView.swift in Sources */,
+				C94306FD398C5765BE837EB6 /* GitCommand.swift in Sources */,
 				403BCBA655C9C7E6A7334B10 /* GitRepository.swift in Sources */,
 				666B59EF3CBD9F90473E64D1 /* HemdiffCore.swift in Sources */,
 				4A8E78D564DA9C4F3F710635 /* LocationsView.swift in Sources */,

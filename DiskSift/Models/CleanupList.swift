@@ -26,17 +26,25 @@ enum CleanupList {
         artifacts: [Artifact],
         worktrees: [Worktree],
         category: CleanupCategory?,
-        search: String
+        search: String,
+        home: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> [CleanupGroup] {
         var groups: [String: CleanupGroup] = [:]
+        let containers = Dictionary(
+            ArtifactContainers.all(in: home).map { ($0.url.path, $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
 
         for artifact in artifacts
         where (category == nil || artifact.kind.category == category) && matches(artifact.path, search) {
             let id: String
             if artifact.kind.isKnownContainerArtifact {
-                id = "tool:" + artifact.kind.family
+                // One card per tool: "Xcode DerivedData", "Cargo registry", "App caches".
+                let parent = artifact.url.deletingLastPathComponent().standardizedFileURL.path
+                let label = containers[parent]?.label ?? artifact.kind.title
+                id = "tool:" + label
                 if groups[id] == nil {
-                    groups[id] = CleanupGroup(id: id, title: artifact.kind.family, detail: "Shared by all projects")
+                    groups[id] = CleanupGroup(id: id, title: label, detail: parent.abbreviatingHome)
                 }
             } else {
                 id = "project:" + (artifact.repositoryCommonPath ?? artifact.projectPath)
@@ -100,6 +108,10 @@ enum CleanupList {
             ?? artifacts.map(\.projectPath).min()
             ?? ""
     }
+}
+
+extension Worktree {
+    var isRemovable: Bool { verdict.isRemovable }
 }
 
 extension Artifact {

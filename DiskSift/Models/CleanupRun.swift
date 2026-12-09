@@ -92,8 +92,10 @@ enum CleanupCategory: String, CaseIterable, Identifiable {
 extension ArtifactKind {
     var category: CleanupCategory {
         switch self {
-        case .turboCache, .pytestCache, .ruffCache, .mypyCache: .caches
-        default: .buildOutput
+        case .turboCache, .pytestCache, .ruffCache, .mypyCache,
+             .xcodeDeviceSupport, .simulatorCache, .appCache, .packageCache: .caches
+        case .rustTarget, .nodeModules, .nextBuild, .xcodeDerivedData, .swiftBuild,
+             .terraformProviders, .mavenTarget, .gradleBuild: .buildOutput
         }
     }
 }

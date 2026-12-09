@@ -83,6 +83,7 @@ final class AppModel: ObservableObject {
     private var maintainedContentIndex: String?
     /// A cleanup stopped a running scan. A new scan starts when the cleanup is done.
     private var owesScan = false
+    private var worktreesInspectedAt = Date.distantPast
 
     /// The age at which the window says the results are old.
     static let freshnessInterval: TimeInterval = 6 * 60 * 60
@@ -204,7 +205,13 @@ final class AppModel: ObservableObject {
     /// screen and usable while the new scan runs, so nobody waits for it.
     func scanIfOutdated(now: Date = Date()) {
         guard scansAutomatically, !isShowingSetup else { return }
-        guard !coversCurrentRoots || !snapshot.isFresh(at: now, maxAge: Self.automaticScanInterval) else { return }
+        guard !coversCurrentRoots || !snapshot.isFresh(at: now, maxAge: Self.automaticScanInterval) else {
+            // The saved list has no worktrees in it. They are checked again on their own.
+            if now.timeIntervalSince(worktreesInspectedAt) > Self.automaticScanInterval {
+                Task { await refreshWorktrees() }
+            }
+            return
+        }
         startScan()
     }
 
@@ -499,7 +506,7 @@ final class AppModel: ObservableObject {
                     ))
                 case .failure(let error):
                     current.failures.append(
-                        CleanupFailure(id: worktree.id, path: worktree.path, message: error.localizedDescription)
+                        CleanupFailure(id: worktree.id, path: worktree.path, message: error.summary)
                     )
                 }
                 refreshVolume()
@@ -616,6 +623,7 @@ final class AppModel: ObservableObject {
     func refreshWorktrees() async {
         guard !isInspectingWorktrees, !isDeleting else { return }
         isInspectingWorktrees = true
+        worktreesInspectedAt = Date()
         defer { isInspectingWorktrees = false }
         let found = await worktreeInspector.worktrees(seeds: worktreeSeeds)
         guard !isDeleting else { return }
