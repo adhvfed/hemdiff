@@ -65,7 +65,6 @@ typedef enum {
     HMD_REMOVE_OK = 0,
     HMD_REMOVE_REPLACED = 1,
     HMD_REMOVE_NESTED_VCS = 2,
-    HMD_REMOVE_MOUNT_OR_SPECIAL = 3,
     HMD_REMOVE_TOO_DEEP = 4,
     HMD_REMOVE_IO_ERROR = 5,
     HMD_REMOVE_CANCELLED = 6,
@@ -78,13 +77,6 @@ int hmd_measure_tree(const char *root_path, int max_threads,
                      hmd_measure_result *out);
 int hmd_list_dir_bulk(const char *path, hmd_bulk_dir *out);
 void hmd_free_bulk_dir(hmd_bulk_dir *dir);
-int hmd_verify_removable_tree(const char *root_path,
-                              uint64_t expected_device,
-                              uint64_t expected_mount_id,
-                              uint64_t expected_inode,
-                              int max_threads,
-                              int (*cancelled)(void *), void *context,
-                              int *out_reason);
 int hmd_remove_tree(const char *parent_path,
                     const char *name,
                     uint64_t expected_device,
@@ -94,6 +86,7 @@ int hmd_remove_tree(const char *parent_path,
                     int (*cancelled)(void *), void *context,
                     int64_t *out_bytes,
                     int *out_kept_repositories,
+                    int *out_kept_special,
                     int64_t *live_bytes,
                     int *out_reason);
 int64_t hmd_load_i64(const int64_t *value);

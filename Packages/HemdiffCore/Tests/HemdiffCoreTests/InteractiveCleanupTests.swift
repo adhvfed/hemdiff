@@ -213,20 +213,29 @@ final class InteractiveCleanupTests: XCTestCase {
     XCTAssertFalse(FileManager.default.fileExists(atPath: other.path))
   }
 
-  func testStreamingCleanupRefusesSpecialFilesWithoutDeletingSiblings() throws {
+  func testCleanupLeavesAPipeInPlaceAndDeletesEverythingAroundIt() throws {
     let (home, artifact) = try fixture()
     defer { try? FileManager.default.removeItem(at: home) }
-    let pipe = artifact.url.appendingPathComponent("z-pipe")
+    let cache = artifact.url.appendingPathComponent("cache/server", isDirectory: true)
+    try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
+    let pipe = cache.appendingPathComponent("z-pipe")
     XCTAssertEqual(mkfifo(pipe.path, 0o600), 0)
+    let besidePipe = cache.appendingPathComponent("chunk.js")
+    try Data(repeating: 1, count: 4_096).write(to: besidePipe)
+    let rootPipe = artifact.url.appendingPathComponent("a-pipe")
+    XCTAssertEqual(mkfifo(rootPipe.path, 0o600), 0)
     let service = InteractiveCleanup(
       coordinationDirectory: home.appendingPathComponent("coordination"))
     let plan = try service.prepare([artifact], allowingActiveOutput: true)
     let result = service.execute(plan)
-    XCTAssertTrue(result.reclaimedIDs.isEmpty)
-    XCTAssertEqual(result.reclaimedBytes, 0)
-    XCTAssertTrue(result.failures[artifact.id]?.contains("Mounts and special files") == true)
+    XCTAssertEqual(result.reclaimedIDs, [artifact.id])
+    XCTAssertTrue(result.failures.isEmpty)
+    XCTAssertEqual(result.keptSpecialFiles, 2)
+    XCTAssertGreaterThan(result.reclaimedBytes, 0)
     XCTAssertTrue(FileManager.default.fileExists(atPath: pipe.path))
-    XCTAssertTrue(FileManager.default.fileExists(atPath: artifact.url.appendingPathComponent("output").path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: rootPipe.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: besidePipe.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: artifact.url.appendingPathComponent("output").path))
   }
 
   func testStreamingCleanupRechecksGitIndexAfterReview() throws {
@@ -303,6 +312,105 @@ final class InteractiveCleanupTests: XCTestCase {
     Thread.sleep(forTimeInterval: 1.05)
     XCTAssertFalse(service.execute(plan).failures.isEmpty)
     XCTAssertTrue(FileManager.default.fileExists(atPath: artifact.path))
+  }
+
+  // MARK: Delete without a review
+
+  /// A second build folder in the project of `fixture()`.
+  private func nodeModules(in project: URL) throws -> Artifact {
+    let output = project.appendingPathComponent("node_modules")
+    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+    try Data(repeating: 5, count: 65_536).write(to: output.appendingPathComponent("package.tgz"))
+    return Artifact(
+      kind: .nodeModules, path: output.path, projectPath: project.path,
+      allocatedBytes: 65_536, createdAt: nil, modifiedAt: nil,
+      fileIdentity: try ArtifactFileIdentity.capture(at: output))
+  }
+
+  func testDeleteNowDeletesFoldersInOrderWithoutAReview() throws {
+    let (home, first) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let second = try nodeModules(in: first.projectURL)
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+    var asked: [String] = []
+    let result = service.deleteNow([first, second], shouldDelete: { asked.append($0.id); return true })
+    XCTAssertEqual(asked, [first.id, second.id])
+    XCTAssertEqual(result.reclaimedIDs, [first.id, second.id])
+    XCTAssertTrue(result.failures.isEmpty)
+    XCTAssertGreaterThan(result.reclaimedBytes, 0)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: second.path))
+    XCTAssertTrue(FileManager.default.fileExists(
+      atPath: first.projectURL.appendingPathComponent("package.json").path))
+  }
+
+  func testDeleteNowLeavesAFolderItIsToldToLeave() throws {
+    let (home, first) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let second = try nodeModules(in: first.projectURL)
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+    let result = service.deleteNow([first, second], shouldDelete: { $0.id == first.id })
+    XCTAssertEqual(result.reclaimedIDs, [first.id])
+    XCTAssertTrue(result.failures.isEmpty)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: second.url.appendingPathComponent("package.tgz").path))
+  }
+
+  func testDeleteNowContinuesAfterAFolderWithTrackedFiles() throws {
+    let (home, tracked) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let other = try nodeModules(in: tracked.projectURL)
+    XCTAssertEqual(try HostCommand.run(["/usr/bin/git", "-C", tracked.projectPath, "init", "-q"]).0, 0)
+    XCTAssertEqual(try HostCommand.run(["/usr/bin/git", "-C", tracked.projectPath, "add", ".next/output"]).0, 0)
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+    let result = service.deleteNow([tracked, other])
+    XCTAssertEqual(result.reclaimedIDs, [other.id])
+    XCTAssertTrue(result.failures[tracked.id]?.contains("Git-tracked") == true)
+    XCTAssertEqual(
+      try String(contentsOf: tracked.url.appendingPathComponent("output"), encoding: .utf8), "original")
+    XCTAssertFalse(FileManager.default.fileExists(atPath: other.path))
+  }
+
+  func testDeleteNowTreatsAFolderThatIsAlreadyGoneAsDone() throws {
+    let (home, gone) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let other = try nodeModules(in: gone.projectURL)
+    try FileManager.default.removeItem(at: gone.url)
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+    let result = service.deleteNow([gone, other])
+    XCTAssertEqual(result.reclaimedIDs, [gone.id, other.id])
+    XCTAssertTrue(result.failures.isEmpty)
+  }
+
+  func testDeleteNowDoesNotDeleteAFolderThatWasReplacedSinceTheScan() throws {
+    let (home, artifact) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    try FileManager.default.moveItem(at: artifact.url, to: home.appendingPathComponent("original"))
+    try FileManager.default.createDirectory(at: artifact.url, withIntermediateDirectories: true)
+    let replacement = artifact.url.appendingPathComponent("keep")
+    try Data("replacement".utf8).write(to: replacement)
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+    let result = service.deleteNow([artifact])
+    XCTAssertTrue(result.reclaimedIDs.isEmpty)
+    XCTAssertNotNil(result.failures[artifact.id])
+    XCTAssertTrue(FileManager.default.fileExists(atPath: replacement.path))
+  }
+
+  func testDeleteNowStopsBeforeTheNextFolderWhenCancelled() throws {
+    let (home, first) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let second = try nodeModules(in: first.projectURL)
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+    var deleted = 0
+    let result = service.deleteNow(
+      [first, second], shouldDelete: { _ in deleted += 1; return true }, cancelled: { deleted >= 1 })
+    XCTAssertTrue(result.failures.isEmpty)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: second.path))
   }
 
 }

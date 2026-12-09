@@ -127,11 +127,10 @@ public enum FastFilesystem {
     )
   }
 
-  /// Reason returned by `verifyRemovableTree` / `removeTree` when verification or deletion refuses.
+  /// Why `removeTree` stopped.
   public enum RemovalFailureReason: Int32, Error, Equatable, Sendable {
     case replaced = 1
     case nestedVCS = 2
-    case mountOrSpecial = 3
     case tooDeep = 4
     case ioError = 5
     case cancelled = 6
@@ -153,55 +152,23 @@ public enum FastFilesystem {
     public var removedBytes: Int64 { hmd_load_i64(counter) }
   }
 
-  /// What `removeTree` did. With `keptRepositories > 0` the tree still exists and holds
+  /// What `removeTree` did. With something kept, the tree still exists and holds
   /// only those repositories and the folders that lead to them.
   public struct TreeRemoval: Equatable, Sendable {
     public let removedBytes: Int64
     public let keptRepositories: Int
+    /// Sockets, pipes, devices and mounts found in the tree. They are never unlinked.
+    public let keptSpecialFiles: Int
   }
 
-  /// Multi-threaded C preflight that walks a directory tree without following symlinks and
-  /// rejects mount crossings, special files, depth > 256, a replaced root, or a root that is
-  /// itself a repository (`.git`/`.hg`/`.svn`), without retaining per-file metadata in memory.
-  /// A repository below the root is skipped, because `removeTree` keeps it.
-  public static func verifyRemovableTree(
-    atPath path: String,
-    expectedDevice: UInt64,
-    expectedMountID: UInt64,
-    expectedInode: UInt64,
-    maxThreads: Int = 4,
-    cancelled: () -> Bool = { false }
-  ) throws {
-    if cancelled() { throw CancellationError() }
-    var rawReason: Int32 = 0
-    let status: Int32 = withoutActuallyEscaping(cancelled) { escapingCancel in
-      let box = CancellationBox(escapingCancel)
-      return withExtendedLifetime(box) {
-        let ptr = Unmanaged.passUnretained(box).toOpaque()
-        return path.withCString { cPath in
-          hmd_verify_removable_tree(
-            cPath,
-            expectedDevice,
-            expectedMountID,
-            expectedInode,
-            Int32(max(1, min(8, maxThreads))),
-            fastCancelBridge,
-            ptr,
-            &rawReason
-          )
-        }
-      }
-    }
-    if status == 0 { return }
-    if status == -2 || rawReason == Int32(HMD_REMOVE_CANCELLED.rawValue) {
-      throw CancellationError()
-    }
-    throw RemovalFailureReason(rawValue: rawReason) ?? .ioError
-  }
-
-  /// Parallel C no-follow tree remover (`openat(O_NOFOLLOW)` + `unlinkat`) that re-verifies root
-  /// identity, mount boundaries and file types before every unlink. A folder below the root
-  /// that holds `.git`/`.hg`/`.svn` is a repository and is kept whole.
+  /// Parallel C no-follow tree remover (`openat(O_NOFOLLOW)` + `unlinkat`). It checks the
+  /// root identity, then the mount and the file type of every entry right before the unlink,
+  /// so the first file is deleted without a walk over the whole tree first.
+  ///
+  /// A root that holds `.git`/`.hg`/`.svn` is refused with every file in place. A folder
+  /// below the root that holds one is a repository and is kept whole. A socket, a pipe, a
+  /// device or a mount is left in place and everything around it is removed. A depth over
+  /// 256 stops the removal: entries deleted before that point stay deleted.
   public static func removeTree(
     parentPath: String,
     name: String,
@@ -215,6 +182,7 @@ public enum FastFilesystem {
     if cancelled() { throw CancellationError() }
     var removedBytes: Int64 = 0
     var keptRepositories: Int32 = 0
+    var keptSpecialFiles: Int32 = 0
     var rawReason: Int32 = 0
     let status: Int32 = withoutActuallyEscaping(cancelled) { escapingCancel in
       let box = CancellationBox(escapingCancel)
@@ -233,6 +201,7 @@ public enum FastFilesystem {
               ptr,
               &removedBytes,
               &keptRepositories,
+              &keptSpecialFiles,
               progress?.counter,
               &rawReason
             )
@@ -241,7 +210,9 @@ public enum FastFilesystem {
       }
     }
     if status == 0 {
-      return TreeRemoval(removedBytes: removedBytes, keptRepositories: Int(keptRepositories))
+      return TreeRemoval(
+        removedBytes: removedBytes, keptRepositories: Int(keptRepositories),
+        keptSpecialFiles: Int(keptSpecialFiles))
     }
     if status == -2 || rawReason == Int32(HMD_REMOVE_CANCELLED.rawValue) {
       throw CancellationError()

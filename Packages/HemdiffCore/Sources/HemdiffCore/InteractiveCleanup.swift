@@ -184,6 +184,74 @@ public struct InteractiveCleanup: Sendable {
       preparationFailures: [:], serviceID: serviceID)
   }
 
+  /// Deletes folders one after another without a review, starting with the first one at once.
+  ///
+  /// Each folder gets the checks of a reviewed cleanup right before it is deleted, so
+  /// nothing is inspected up front. `shouldDelete` is asked before each folder. A folder
+  /// it declines is left alone and is in neither the removed nor the failed set.
+  public func deleteNow(
+    _ artifacts: [Artifact], progress: CleanupProgress? = nil,
+    shouldDelete: (Artifact) -> Bool = { _ in true },
+    cancelled: () -> Bool = { false }
+  ) -> ReclaimResult {
+    var removed = Set<String>()
+    var bytes: Int64 = 0
+    var failures: [String: String] = [:]
+    var keptRepositories = 0
+    var keptSpecialFiles = 0
+    do {
+      try CleanupExecutionLock.withLock(at: coordinationDirectory) {
+        for artifact in artifacts {
+          if cancelled() { throw CancellationError() }
+          guard shouldDelete(artifact) else { continue }
+          progress?.begin(artifact)
+          if Self.isGone(artifact.path) {
+            // Something else deleted the folder already, which is the result wanted.
+            removed.insert(artifact.id)
+            progress?.removed(artifact)
+            continue
+          }
+          do {
+            try validator.validate(artifact)
+            if !artifact.kind.isKnownContainerArtifact {
+              try HostCommand.refuseTracked(artifact, cancelled: cancelled)
+            }
+            let current = try ArtifactFilesystem.snapshot(
+              artifact, quietInterval: 0, now: Date(), cancelled: cancelled,
+              validatedKnownContainer: artifact.kind.isKnownContainerArtifact,
+              allowingContentChanges: true, rootOnly: true)
+            let removal = try ArtifactFilesystem.removeActiveFast(
+              artifact, stamp: current, progress: progress?.removal, cancelled: cancelled)
+            bytes = bytes.addingClamped(removal.removedBytes)
+            keptRepositories += removal.keptRepositories
+            keptSpecialFiles += removal.keptSpecialFiles
+            removed.insert(artifact.id)
+            progress?.removed(artifact)
+          } catch is CancellationError {
+            throw CancellationError()
+          } catch {
+            failures[artifact.id] = error.localizedDescription
+            progress?.failed(artifact, error.localizedDescription)
+          }
+        }
+      }
+    } catch is CancellationError {
+      // Folders that were not reached stay as they are. They are not failures.
+    } catch {
+      for artifact in artifacts where !removed.contains(artifact.id) {
+        failures[artifact.id] = error.localizedDescription
+      }
+    }
+    return .init(
+      reclaimedIDs: removed, reclaimedBytes: bytes, failures: failures,
+      keptRepositories: keptRepositories, keptSpecialFiles: keptSpecialFiles)
+  }
+
+  private static func isGone(_ path: String) -> Bool {
+    var info = stat()
+    return lstat(path, &info) != 0 && errno == ENOENT
+  }
+
   public func execute(
     _ plan: InteractiveCleanupPlan, progress: CleanupProgress? = nil,
     cancelled: () -> Bool = { false }
@@ -192,6 +260,7 @@ public struct InteractiveCleanup: Sendable {
     var bytes: Int64 = 0
     var failures: [String: String] = [:]
     var keptRepositories = 0
+    var keptSpecialFiles = 0
     do {
       try CleanupExecutionLock.withLock(at: coordinationDirectory) {
         guard plan.serviceID == serviceID, Date() < plan.expiresAt else {
@@ -228,6 +297,7 @@ public struct InteractiveCleanup: Sendable {
                 artifact, stamp: current, progress: progress?.removal, cancelled: cancelled)
               bytes = bytes.addingClamped(removal.removedBytes)
               keptRepositories += removal.keptRepositories
+              keptSpecialFiles += removal.keptSpecialFiles
               removed.insert(artifact.id)
               progress?.removed(artifact)
             } catch is CancellationError {
@@ -280,6 +350,6 @@ public struct InteractiveCleanup: Sendable {
     }
     return .init(
       reclaimedIDs: removed, reclaimedBytes: bytes, failures: failures,
-      keptRepositories: keptRepositories)
+      keptRepositories: keptRepositories, keptSpecialFiles: keptSpecialFiles)
   }
 }

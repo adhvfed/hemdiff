@@ -335,12 +335,12 @@ struct ArtifactFilesystem {
     return removed.addingClamped(expected.allocatedBytes)
   }
 
-  /// Fast interactive override backed by multi-threaded C `getattrlistbulk(2)` preflight and
-  /// parallel `openat(O_NOFOLLOW)` + `unlinkat` deletion.
-  /// Never follows symlinks or crosses mounts, and refuses special files, depth > 256 or a
-  /// replaced root, without allocating a Swift dictionary for every file.
+  /// Fast interactive override backed by the parallel C remover (`openat(O_NOFOLLOW)` +
+  /// `unlinkat`). It starts deleting at once: every entry is checked right before its unlink.
+  /// Never follows symlinks or crosses mounts, and stops at a depth over 256 or a replaced root.
   /// A repository inside the build output (a Git worktree, a cloned test suite) is kept whole
   /// and everything around it is removed, so one checkout cannot block the whole cleanup.
+  /// A socket, a pipe or a mount is left in place in the same way.
   static func removeActiveFast(
     _ artifact: Artifact,
     stamp: ArtifactStamp,
@@ -353,16 +353,14 @@ struct ArtifactFilesystem {
     let physical = PathSafety.physicalSystemPath(artifact.url)
     let threads = max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))
 
-    func mapReason(_ reason: FastFilesystem.RemovalFailureReason, phase: String) -> Error {
+    func mapReason(_ reason: FastFilesystem.RemovalFailureReason) -> Error {
       switch reason {
       case .replaced:
-        return AgentServiceError.refused("Artifact replaced \(phase)")
+        return AgentServiceError.refused("Artifact replaced during deletion")
       case .nestedVCS:
         return AgentServiceError.refused("This folder is a repository, so it is not build output")
-      case .mountOrSpecial:
-        return AgentServiceError.refused("Mounts and special files cannot be cleaned")
       case .tooDeep:
-        return AgentServiceError.refused("Build output is nested too deeply to \(phase == "before deletion" ? "inspect" : "delete")")
+        return AgentServiceError.refused("Build output is nested too deeply to delete")
       case .ioError:
         return AgentServiceError.refused("Could not remove artifact directory. A running build may be recreating files.")
       case .permissionDenied:
@@ -370,19 +368,6 @@ struct ArtifactFilesystem {
       case .cancelled:
         return CancellationError()
       }
-    }
-
-    do {
-      try FastFilesystem.verifyRemovableTree(
-        atPath: physical.path,
-        expectedDevice: expected.device,
-        expectedMountID: expected.mountID,
-        expectedInode: expected.inode,
-        maxThreads: threads,
-        cancelled: cancelled
-      )
-    } catch let reason as FastFilesystem.RemovalFailureReason {
-      throw mapReason(reason, phase: "before deletion")
     }
 
     do {
@@ -397,7 +382,7 @@ struct ArtifactFilesystem {
         cancelled: cancelled
       )
     } catch let reason as FastFilesystem.RemovalFailureReason {
-      throw mapReason(reason, phase: "during deletion")
+      throw mapReason(reason)
     }
   }
 

@@ -97,7 +97,7 @@ final class FastFilesystemTests: XCTestCase {
     XCTAssertEqual(byName["alias"]?.kind, .symbolicLink)
   }
 
-  func testVerifyAndRemoveTreeEnforcesSafetyAndDeletesInParallel() throws {
+  func testRemoveTreeEnforcesSafetyAndDeletesInParallel() throws {
     let root = try makeTempDir()
     defer { try? FileManager.default.removeItem(at: root) }
 
@@ -113,6 +113,9 @@ final class FastFilesystemTests: XCTestCase {
     try FileManager.default.createDirectory(at: rootGit, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: siblingFile.deletingLastPathComponent(), withIntermediateDirectories: true)
     try Data("hello".utf8).write(to: siblingFile)
+    // Files next to `.git` are listed before and after it, whatever order the folder gives.
+    let filesBesideGit = ["!first", "0", "Makefile", "README", "zz-last"].map { vcsTree.appendingPathComponent($0) }
+    for file in filesBesideGit { try Data("source".utf8).write(to: file) }
 
     let vcsFD = hmd_open_directory(vcsTree.path)
     XCTAssertGreaterThanOrEqual(vcsFD, 0)
@@ -120,17 +123,6 @@ final class FastFilesystemTests: XCTestCase {
     XCTAssertEqual(hmd_stat_fd(vcsFD, &vcsStat), 0)
     _ = hmd_close(vcsFD)
 
-    XCTAssertThrowsError(
-      try FastFilesystem.verifyRemovableTree(
-        atPath: vcsTree.path,
-        expectedDevice: vcsStat.device,
-        expectedMountID: vcsStat.mount_id,
-        expectedInode: vcsStat.inode,
-        maxThreads: 4
-      )
-    ) { error in
-      XCTAssertEqual(error as? FastFilesystem.RemovalFailureReason, .nestedVCS)
-    }
     XCTAssertThrowsError(
       try FastFilesystem.removeTree(
         parentPath: root.path,
@@ -144,11 +136,15 @@ final class FastFilesystemTests: XCTestCase {
       XCTAssertEqual(error as? FastFilesystem.RemovalFailureReason, .nestedVCS)
     }
     XCTAssertTrue(FileManager.default.fileExists(atPath: siblingFile.path))
+    for file in filesBesideGit {
+      XCTAssertTrue(FileManager.default.fileExists(atPath: file.path), file.lastPathComponent)
+    }
 
     // 2. Replaced root (wrong inode) must be refused.
     XCTAssertThrowsError(
-      try FastFilesystem.verifyRemovableTree(
-        atPath: vcsTree.path,
+      try FastFilesystem.removeTree(
+        parentPath: root.path,
+        name: vcsTree.lastPathComponent,
         expectedDevice: vcsStat.device,
         expectedMountID: vcsStat.mount_id,
         expectedInode: vcsStat.inode &+ 1,
@@ -181,13 +177,6 @@ final class FastFilesystemTests: XCTestCase {
     XCTAssertEqual(hmd_stat_fd(cleanFD, &cleanStat), 0)
     _ = hmd_close(cleanFD)
 
-    try FastFilesystem.verifyRemovableTree(
-      atPath: cleanTree.path,
-      expectedDevice: cleanStat.device,
-      expectedMountID: cleanStat.mount_id,
-      expectedInode: cleanStat.inode,
-      maxThreads: 4
-    )
     let removedBytes = try FastFilesystem.removeTree(
       parentPath: root.path,
       name: cleanTree.lastPathComponent,
@@ -230,9 +219,6 @@ final class FastFilesystemTests: XCTestCase {
     XCTAssertEqual(hmd_stat_fd(fd, &info), 0)
     _ = hmd_close(fd)
 
-    try FastFilesystem.verifyRemovableTree(
-      atPath: target.path, expectedDevice: info.device, expectedMountID: info.mount_id,
-      expectedInode: info.inode, maxThreads: 4)
     let removal = try FastFilesystem.removeTree(
       parentPath: root.path, name: "target", expectedDevice: info.device,
       expectedMountID: info.mount_id, expectedInode: info.inode, maxThreads: 4)
@@ -285,9 +271,6 @@ final class FastFilesystemTests: XCTestCase {
     try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: target.path)
 
     let info = identity(of: target)
-    try FastFilesystem.verifyRemovableTree(
-      atPath: target.path, expectedDevice: info.device, expectedMountID: info.mount_id,
-      expectedInode: info.inode, maxThreads: 4)
     let removal = try FastFilesystem.removeTree(
       parentPath: root.path, name: "build", expectedDevice: info.device,
       expectedMountID: info.mount_id, expectedInode: info.inode, maxThreads: 4)
