@@ -25,6 +25,8 @@ typedef struct {
     int64_t files;
     int64_t directories;
     int64_t errors;
+    /* Newest modification time of any file or folder inside the tree, in seconds. 0 when empty. */
+    int64_t newest_mtime;
 } hmd_measure_result;
 
 typedef enum {

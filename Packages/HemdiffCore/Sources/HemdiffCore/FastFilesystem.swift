@@ -6,12 +6,15 @@ public struct FastDirectoryMeasurement: Equatable, Sendable {
   public let files: Int
   public let directories: Int
   public let errors: Int
+  /// When anything inside the folder was last written. Nil for an empty folder.
+  public let newestModification: Date?
 
-  public init(bytes: Int64, files: Int, directories: Int, errors: Int) {
+  public init(bytes: Int64, files: Int, directories: Int, errors: Int, newestModification: Date? = nil) {
     self.bytes = bytes
     self.files = files
     self.directories = directories
     self.errors = errors
+    self.newestModification = newestModification
   }
 }
 
@@ -78,7 +81,9 @@ public enum FastFilesystem {
       bytes: raw.bytes,
       files: Int(clamping: raw.files),
       directories: Int(clamping: raw.directories),
-      errors: Int(clamping: raw.errors)
+      errors: Int(clamping: raw.errors),
+      newestModification: raw.newest_mtime > 0
+        ? Date(timeIntervalSince1970: TimeInterval(raw.newest_mtime)) : nil
     )
   }
 

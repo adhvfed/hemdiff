@@ -345,4 +345,27 @@ final class FastFilesystemTests: XCTestCase {
     XCTAssertTrue(FileManager.default.fileExists(atPath: locked.path))
   }
   #endif
+
+  func testMeasureReportsTheNewestWriteInsideTheTree() throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent("hemdiff-newest-\(UUID().uuidString)")
+    let nested = root.appendingPathComponent("debug/deps")
+    try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let old = Date(timeIntervalSince1970: 1_600_000_000)
+    let recent = Date(timeIntervalSince1970: 1_700_000_000)
+    let file = nested.appendingPathComponent("lib.rlib")
+    try Data(repeating: 1, count: 16).write(to: file)
+    try FileManager.default.setAttributes([.modificationDate: recent], ofItemAtPath: file.path)
+    for folder in [nested, nested.deletingLastPathComponent(), root] {
+      try FileManager.default.setAttributes([.modificationDate: old], ofItemAtPath: folder.path)
+    }
+
+    for threads in [1, 4] {
+      let measured = try FastFilesystem.measureDirectory(atPath: root.path, maxThreads: threads)
+      XCTAssertEqual(measured.newestModification, recent, "threads: \(threads)")
+    }
+    let empty = root.appendingPathComponent("empty")
+    try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
+    XCTAssertNil(try FastFilesystem.measureDirectory(atPath: empty.path).newestModification)
+  }
 }

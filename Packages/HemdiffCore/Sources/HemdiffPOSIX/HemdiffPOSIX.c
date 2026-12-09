@@ -636,6 +636,18 @@ static int measure_is_cancelled(hmd_measure_state *st) {
     return 0;
 }
 
+static void measure_note_mtime(hmd_measure_result *local, int64_t seconds) {
+    if (seconds > local->newest_mtime) local->newest_mtime = seconds;
+}
+
+static int64_t stat_mtime_sec(const struct stat *info) {
+#ifdef __APPLE__
+    return (int64_t)info->st_mtimespec.tv_sec;
+#else
+    return (int64_t)info->st_mtim.tv_sec;
+#endif
+}
+
 static int measure_dir_posix(int dirfd, const char *dir_path, size_t dir_len, int depth,
                              hmd_measure_state *st, hmd_measure_result *local, hmd_job_vec *children) {
     DIR *dir = fdopendir(dirfd);
@@ -661,6 +673,7 @@ static int measure_dir_posix(int dirfd, const char *dir_path, size_t dir_len, in
             continue;
         }
         if ((uint64_t)info.st_dev != st->root_dev) { errno = 0; continue; }
+        measure_note_mtime(local, stat_mtime_sec(&info));
         if (S_ISDIR(info.st_mode)) {
             local->directories++;
             if (depth + 1 > HMD_MEASURE_MAX_DEPTH) {
@@ -688,7 +701,7 @@ static int measure_dir_bulk(int dirfd, const char *dir_path, size_t dir_len, int
     memset(&al, 0, sizeof(al));
     al.bitmapcount = ATTR_BIT_MAP_COUNT;
     al.commonattr = ATTR_CMN_RETURNED_ATTRS | ATTR_CMN_ERROR | ATTR_CMN_NAME |
-                    ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_FILEID;
+                    ATTR_CMN_DEVID | ATTR_CMN_OBJTYPE | ATTR_CMN_MODTIME | ATTR_CMN_FILEID;
     al.fileattr = ATTR_FILE_LINKCOUNT | ATTR_FILE_ALLOCSIZE;
 
     char buf[65536];
@@ -753,6 +766,7 @@ static int measure_dir_bulk(int dirfd, const char *dir_path, size_t dir_len, int
 
             dev_t dev = 0;
             fsobj_type_t objtype = VNON;
+            struct timespec modified = {0, 0};
             uint64_t fileid = 0;
             uint32_t links = 1;
             off_t allocsz = 0;
@@ -766,6 +780,11 @@ static int measure_dir_bulk(int dirfd, const char *dir_path, size_t dir_len, int
                 if (cur + sizeof(fsobj_type_t) > entry_end) continue;
                 memcpy(&objtype, cur, sizeof(fsobj_type_t));
                 cur += sizeof(fsobj_type_t);
+            }
+            if (ret.commonattr & ATTR_CMN_MODTIME) {
+                if (cur + sizeof(struct timespec) > entry_end) continue;
+                memcpy(&modified, cur, sizeof(struct timespec));
+                cur += sizeof(struct timespec);
             }
             if (ret.commonattr & ATTR_CMN_FILEID) {
                 if (cur + sizeof(uint64_t) > entry_end) continue;
@@ -804,6 +823,7 @@ static int measure_dir_bulk(int dirfd, const char *dir_path, size_t dir_len, int
                 entry_links = (uint32_t)info.st_nlink;
                 entry_alloc = stat_alloc_bytes(&info);
                 kind = mode_to_obj_type(info.st_mode);
+                modified.tv_sec = (time_t)stat_mtime_sec(&info);
             } else {
                 if (objtype == VREG) kind = HMD_OBJ_REG;
                 else if (objtype == VDIR) kind = HMD_OBJ_DIR;
@@ -811,6 +831,7 @@ static int measure_dir_bulk(int dirfd, const char *dir_path, size_t dir_len, int
             }
 
             if (entry_dev != st->root_dev) continue;
+            measure_note_mtime(local, (int64_t)modified.tv_sec);
             if (kind == HMD_OBJ_DIR) {
                 local->directories++;
                 if (depth + 1 > HMD_MEASURE_MAX_DEPTH) {
@@ -855,7 +876,7 @@ static int measure_open_and_scan(const char *path, size_t len, int depth,
 
 static void *measure_worker_main(void *arg) {
     hmd_measure_state *st = (hmd_measure_state *)arg;
-    hmd_measure_result local = {0, 0, 0, 0};
+    hmd_measure_result local = {0, 0, 0, 0, 0};
     hmd_job_vec children = {NULL, 0, 0};
 
     for (;;) {
@@ -925,6 +946,7 @@ finish:
     st->total.files += local.files;
     st->total.directories += local.directories;
     st->total.errors += local.errors;
+    measure_note_mtime(&st->total, local.newest_mtime);
     pthread_mutex_unlock(&st->queue_lock);
     return NULL;
 }
@@ -955,7 +977,7 @@ int hmd_measure_tree(const char *root_path, int max_threads,
     pthread_mutex_init(&st.queue_lock, NULL);
     pthread_cond_init(&st.queue_cond, NULL);
 
-    hmd_measure_result root_local = {0, 0, 1, 0};
+    hmd_measure_result root_local = {0, 0, 1, 0, 0};
     size_t root_len = strlen(root_path);
 #ifdef __APPLE__
     int rc = measure_dir_bulk(root_fd, root_path, root_len, 0, &st, &root_local, &st.queue);
@@ -975,7 +997,7 @@ int hmd_measure_tree(const char *root_path, int max_threads,
 
         if (extra_workers == 0) {
             // Single-threaded fast path: zero thread-spawn overhead.
-            hmd_measure_result local = {0, 0, 0, 0};
+            hmd_measure_result local = {0, 0, 0, 0, 0};
             hmd_job_vec children = {NULL, 0, 0};
             while (st.queue.count > 0) {
                 if (measure_is_cancelled(&st)) { rc = -2; break; }
@@ -1013,6 +1035,7 @@ int hmd_measure_tree(const char *root_path, int max_threads,
             st.total.files += local.files;
             st.total.directories += local.directories;
             st.total.errors += local.errors;
+            measure_note_mtime(&st.total, local.newest_mtime);
         } else {
             pthread_t threads[7];
             int spawned = 0;

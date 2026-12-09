@@ -130,6 +130,7 @@ public struct Artifact: Identifiable, Codable, Hashable, Sendable {
     public let repositoryCommonPath: String?
     public let allocatedBytes: Int64
     public let createdAt: Date?
+    /// When anything inside the folder was last written. A build or an install does that.
     public let modifiedAt: Date?
     public let worktreeName: String?
     public let fileIdentity: ArtifactFileIdentity
