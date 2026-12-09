@@ -25,6 +25,7 @@ struct ArtifactScanner: Sendable {
     var locator = ProjectLocator()
     /// Where a scan writes its file index.
     var indexDirectory = AppPaths.indexes
+    var folderOpenCheck = FolderOpenCheck.shared
 
     private final class EarlyMeasurementCache: @unchecked Sendable {
         private let lock = NSLock()
@@ -54,11 +55,13 @@ struct ArtifactScanner: Sendable {
         if Task.isCancelled { cancelFlag.cancel() }
         let locator = self.locator
         let indexDirectory = self.indexDirectory
+        let folderOpenCheck = self.folderOpenCheck
 
         let work = Task.detached(priority: .utility) {
             try Self.performScan(
                 locator: locator,
                 indexDirectory: indexDirectory,
+                folderOpenCheck: folderOpenCheck,
                 configuration: configuration,
                 cancelFlag: cancelFlag,
                 progress: progress,
@@ -77,6 +80,7 @@ struct ArtifactScanner: Sendable {
     private static func performScan(
         locator: ProjectLocator,
         indexDirectory: URL,
+        folderOpenCheck: FolderOpenCheck,
         configuration: ScanConfiguration,
         cancelFlag: ScanCancelFlag,
         progress: @escaping @Sendable (ScanProgress) -> Void,
@@ -103,6 +107,7 @@ struct ArtifactScanner: Sendable {
                     guard !isCancelled() else { return }
                     if let partial = try? Self.measureMarkers(
                         earlyMarkers,
+                        folderOpenCheck: folderOpenCheck,
                         isCancelled: isCancelled,
                         progress: { reporter.send($0) },
                         cache: earlyCache,
@@ -129,6 +134,7 @@ struct ArtifactScanner: Sendable {
         var result = try Self.measure(
             discovery: discovery,
             configuration: configuration,
+            folderOpenCheck: folderOpenCheck,
             isCancelled: isCancelled,
             progress: { reporter.send($0) },
             cache: earlyCache,
@@ -203,6 +209,7 @@ struct ArtifactScanner: Sendable {
     private static func measure(
         discovery: ProjectDiscovery,
         configuration: ScanConfiguration,
+        folderOpenCheck: FolderOpenCheck,
         isCancelled: @escaping @Sendable () -> Bool,
         progress: @escaping @Sendable (ScanProgress) -> Void,
         cache: EarlyMeasurementCache? = nil,
@@ -210,6 +217,7 @@ struct ArtifactScanner: Sendable {
     ) throws -> DiskSnapshot {
         let batch = try measureMarkers(
             discovery.markers,
+            folderOpenCheck: folderOpenCheck,
             isCancelled: isCancelled,
             progress: progress,
             cache: cache,
@@ -235,6 +243,7 @@ struct ArtifactScanner: Sendable {
 
     private static func measureMarkers(
         _ markers: [ProjectMarker],
+        folderOpenCheck: FolderOpenCheck,
         isCancelled: @escaping @Sendable () -> Bool,
         progress: @escaping @Sendable (ScanProgress) -> Void,
         cache: EarlyMeasurementCache?,
@@ -314,7 +323,12 @@ struct ArtifactScanner: Sendable {
             if !recordToCache, let cached = cache?.lookup(path: candidate.artifactURL.path, identity: candidate.fileIdentity) {
                 return .measured(candidate, cached)
             }
-            let outcome = measureCandidate(candidate, maxThreads: innerThreads, isCancelled: isCancelled)
+            let outcome = measureCandidate(
+                candidate,
+                folderOpenCheck: folderOpenCheck,
+                maxThreads: innerThreads,
+                isCancelled: isCancelled
+            )
             if recordToCache, case let .measured(_, measured) = outcome {
                 cache?.store(path: candidate.artifactURL.path, identity: candidate.fileIdentity, measurement: measured)
             }
@@ -485,9 +499,16 @@ struct ArtifactScanner: Sendable {
 
     private static func measureCandidate(
         _ candidate: Candidate,
+        folderOpenCheck: FolderOpenCheck,
         maxThreads: Int,
         isCancelled: @escaping @Sendable () -> Bool
     ) -> MeasurementOutcome {
+        // Tool caches sit next to folders that macOS protects with a consent
+        // prompt. Measuring one of those would wait for the user's reply.
+        if candidate.marker.kind.isKnownContainerArtifact,
+           folderOpenCheck.check(candidate.artifactURL.path) != .opens {
+            return .skippedError
+        }
         do {
             let measured = try FastFilesystem.measureDirectory(
                 atPath: candidate.artifactURL.path,

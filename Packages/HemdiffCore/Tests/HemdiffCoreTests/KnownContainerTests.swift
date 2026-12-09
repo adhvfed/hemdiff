@@ -66,7 +66,7 @@ final class KnownContainerTests: XCTestCase {
     for container in ArtifactContainers.all(in: home) {
       let name: String
       switch container.children {
-      case .each: name = "Example-abc"
+      case .each, .eachFromOtherVendors: name = "Example-abc"
       case let .named(names): name = try XCTUnwrap(names.first)
       }
       let child = try artifact(container.kind, at: container.url.appendingPathComponent(name))
@@ -92,6 +92,10 @@ final class KnownContainerTests: XCTestCase {
   func testRefusesDotNameInContainerThatAllowsEachChild() throws {
     assertRefused(try artifact(.appCache, at: "Library/Caches/.hidden"), .unexpectedPath)
     assertRefused(try artifact(.appCache, at: ".cache/.git"), .unexpectedPath)
+  }
+
+  func testRefusesTheCacheOfAnAppleApp() throws {
+    assertRefused(try artifact(.appCache, at: "Library/Caches/com.apple.Music"), .unexpectedPath)
   }
 
   func testRefusesKindThatDoesNotMatchTheContainer() throws {

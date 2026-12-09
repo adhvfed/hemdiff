@@ -47,7 +47,8 @@ final class ProjectLocatorTests: XCTestCase {
         let manager = FileManager.default
         let home = fixture.url
         for folder in [
-            "Library/Caches/com.example.App", "Library/Caches/.hidden", ".cargo/registry/cache",
+            "Library/Caches/com.example.App", "Library/Caches/com.apple.Music",
+            "Library/Caches/.hidden", ".cargo/registry/cache",
             ".cargo/registry/index", ".npm/_cacache", "Outside",
         ] {
             try manager.createDirectory(at: home.appendingPathComponent(folder), withIntermediateDirectories: true)

@@ -8,12 +8,18 @@ public struct KnownContainer: Hashable, Sendable {
     public enum Children: Hashable, Sendable {
         /// Every child folder whose name does not start with a dot.
         case each
+        /// Like `each`, without the caches of Apple's own apps (`com.apple.…`).
+        /// macOS rebuilds those itself, and it protects some of them, such as
+        /// the Music cache, with a consent prompt.
+        case eachFromOtherVendors
         /// Only the child folders with these exact names.
         case named([String])
 
         public func allows(_ name: String) -> Bool {
             switch self {
             case .each: !name.isEmpty && !name.hasPrefix(".")
+            case .eachFromOtherVendors:
+                !name.isEmpty && !name.hasPrefix(".") && !name.hasPrefix("com.apple.")
             case let .named(names): names.contains(name)
             }
         }
@@ -60,7 +66,8 @@ public enum ArtifactContainers {
               label: "Xcode device support", children: .each),
         Entry(kind: .simulatorCache, path: "Library/Developer/CoreSimulator/Caches",
               label: "Simulator caches", children: .each),
-        Entry(kind: .appCache, path: "Library/Caches", label: "App caches", children: .each),
+        Entry(kind: .appCache, path: "Library/Caches", label: "App caches",
+              children: .eachFromOtherVendors),
         Entry(kind: .appCache, path: ".cache", label: "Tool caches", children: .each),
         Entry(kind: .packageCache, path: ".cargo/registry", label: "Cargo registry",
               children: .named(["cache", "src"])),

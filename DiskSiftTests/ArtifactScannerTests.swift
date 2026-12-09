@@ -81,6 +81,28 @@ final class ArtifactScannerTests: XCTestCase {
         XCTAssertFalse(snapshot.artifacts.contains { $0.path == linked.path })
     }
 
+    func testAScanFinishesWhenACacheFolderWaitsForAConsentPrompt() async throws {
+        let home = try TemporaryDirectory()
+        defer { home.remove() }
+        let large = Int(ArtifactScanner.smallestListedCacheBytes) + 1_048_576
+        try home.dataFile("Library/Caches/com.example.Open/blob", byteCount: large)
+        try home.dataFile("Library/Caches/com.example.Protected/blob", byteCount: large)
+        let promptAnswered = DispatchSemaphore(value: 0)
+        defer { promptAnswered.signal() }
+
+        var scanner = ArtifactScanner(locator: ProjectLocator(indexedPaths: { _ in [] }))
+        scanner.folderOpenCheck = FolderOpenCheck(open: { path in
+            if path.hasSuffix("com.example.Protected") { promptAnswered.wait() }
+            return true
+        })
+        let snapshot = try await scanner.scan(configuration: ScanConfiguration(
+            automaticDiscoveryRoot: home.url, explicitRoots: []
+        ))
+
+        XCTAssertEqual(snapshot.artifacts.map(\.projectName), ["com.example.Open"])
+        XCTAssertEqual(snapshot.errorsSkipped, 1)
+    }
+
     func testFindsLargeToolCachesInHomeFolderAndCleansOne() async throws {
         let home = try TemporaryDirectory()
         defer { home.remove() }

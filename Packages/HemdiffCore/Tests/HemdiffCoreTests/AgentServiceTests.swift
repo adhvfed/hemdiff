@@ -123,7 +123,7 @@ final class AgentServiceTests: XCTestCase {
     for container in ArtifactContainers.all(in: f.root) {
       let name: String
       switch container.children {
-      case .each: name = "Example"
+      case .each, .eachFromOtherVendors: name = "Example"
       case let .named(names): name = names[0]
       }
       let child = container.url.appendingPathComponent(name)
