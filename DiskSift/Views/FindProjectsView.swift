@@ -62,7 +62,7 @@ struct FindProjectsView: View {
                     searchTask?.cancel()
                     for url in selection.selected where !included(url) { model.addScanRoot(url) }
                     dismiss()
-                }.buttonStyle(HemdiffButtonStyle(emphasis: .primary)).tint(DiskSiftTheme.node).disabled(selection.selected.isEmpty && !allIncluded)
+                }.buttonStyle(HemdiffButtonStyle(emphasis: .primary)).tint(DiskSiftTheme.accent).disabled(selection.selected.isEmpty && !allIncluded)
             }
         }.padding(24).frame(width: 580, height: 480).buttonStyle(HemdiffButtonStyle())
         .onAppear {
@@ -115,7 +115,7 @@ struct FindProjectsView: View {
                              (suggestion.worktrees > 0 ? " · \(suggestion.worktrees) linked worktrees" : ""))
                             .font(.caption).foregroundStyle(.secondary)
                         if included(suggestion.url) {
-                            Text("Already included").font(.caption).foregroundStyle(DiskSiftTheme.node)
+                            Text("Already included").font(.caption).foregroundStyle(DiskSiftTheme.accent)
                         } else if suggestion.isWorkspace && selection.contains(suggestion.url) {
                             Text("Includes future projects").font(.caption).foregroundStyle(.secondary)
                         }

@@ -87,9 +87,7 @@ final class ContentIndex {
         sqlite3_close(database)
     }
 
-    static func temporary() throws -> ContentIndex {
-        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("DiskSift/Indexes", isDirectory: true)
+    static func temporary(in directory: URL = AppPaths.indexes) throws -> ContentIndex {
         try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
         return try ContentIndex(path: directory.appendingPathComponent("\(UUID().uuidString).sqlite").path, create: true)
     }

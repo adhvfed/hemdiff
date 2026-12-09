@@ -9,41 +9,11 @@ extension ContentKind {
         case .audio: .pink
         case .archives, .diskImages: DiskSiftTheme.rust
         case .logs: .orange
-        case .sourceCode, .models: DiskSiftTheme.node
+        case .sourceCode, .models: DiskSiftTheme.accent
         case .virtualMachines, .applications, .binaries: .blue
         case .databases, .developerData: .indigo
         case .documents, .fonts: .cyan
         case .other: .secondary
-        }
-    }
-}
-
-struct SpaceHero: View {
-    let title: String
-    let bytes: Int64
-    let subtitle: String
-    var color: Color = DiskSiftTheme.node
-    var trailing: String = ""
-    var isAvailable = true
-
-    var body: some View {
-        HStack(spacing: 28) {
-            VStack(alignment: .leading, spacing: 8) {
-                Text(title).font(.system(size: 14, weight: .semibold)).foregroundStyle(.secondary)
-                Text(isAvailable ? ByteText.string(bytes) : "—")
-                    .font(.system(size: 36, weight: .semibold, design: .rounded))
-                    .tracking(-1.5).monospacedDigit().contentTransition(.numericText())
-                Text(subtitle).font(.callout).foregroundStyle(.secondary)
-            }
-            Spacer(minLength: 8)
-            if !trailing.isEmpty { Text(trailing).font(.caption).foregroundStyle(.secondary) }
-        }
-        .padding(20)
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .background {
-            RoundedRectangle(cornerRadius: 18).fill(.background.secondary)
-            RoundedRectangle(cornerRadius: 18).fill(LinearGradient(colors: [color.opacity(0.12), .clear], startPoint: .topLeading, endPoint: .bottomTrailing))
-            RoundedRectangle(cornerRadius: 18).strokeBorder(color.opacity(0.22), lineWidth: 0.75)
         }
     }
 }
@@ -64,7 +34,7 @@ struct FileItemTable: View {
             TableColumn("") { item in
                 Button { toggle(item) } label: {
                     Image(systemName: checked.contains(item.path) ? "checkmark.square.fill" : "square")
-                        .font(.system(size: 16)).foregroundStyle(checked.contains(item.path) ? DiskSiftTheme.node : .secondary)
+                        .font(.system(size: 16)).foregroundStyle(checked.contains(item.path) ? DiskSiftTheme.accent : .secondary)
                 }
                 .buttonStyle(.plain)
                 .disabled(protection != nil && protection?[item.path] != .untracked && !checked.contains(item.path))
@@ -189,7 +159,7 @@ struct FileConfirmationSheet: View {
                 Button(confirmation.permanent ? "Delete Permanently" : "Move to Trash", role: .destructive) {
                     dismiss()
                     confirm()
-                }.buttonStyle(HemdiffButtonStyle(emphasis: confirmation.permanent ? .destructive : .primary)).disabled(model.isBusy)
+                }.buttonStyle(HemdiffButtonStyle(emphasis: confirmation.permanent ? .destructive : .primary)).disabled(model.isCleanupBlocked)
             }
         }.padding(24).frame(width: 560).buttonStyle(HemdiffButtonStyle())
         .onAppear { model.isReviewingDeletion = true }
@@ -197,24 +167,46 @@ struct FileConfirmationSheet: View {
     }
 }
 
-struct ModelMessages: View {
+/// The model's error and notice, shown as small cards that float above the page.
+/// The text is cut after three lines. The full text is in the tooltip.
+struct MessageToasts: View {
     @EnvironmentObject private var model: AppModel
+
     var body: some View {
-        if let error = model.errorMessage {
-            message(error, icon: "exclamationmark.triangle", tint: .orange) { model.errorMessage = nil }
+        VStack(spacing: 8) {
+            if let error = model.errorMessage {
+                toast(error, icon: "exclamationmark.triangle.fill", tint: DiskSiftTheme.amber) { model.errorMessage = nil }
+            }
+            if let notice = model.noticeMessage {
+                toast(notice, icon: "checkmark.circle.fill", tint: DiskSiftTheme.accent) { model.noticeMessage = nil }
+                    .task(id: notice) {
+                        try? await Task.sleep(for: .seconds(7))
+                        if !Task.isCancelled, model.noticeMessage == notice { model.noticeMessage = nil }
+                    }
+            }
         }
-        if let notice = model.noticeMessage {
-            message(notice, icon: "checkmark.circle", tint: DiskSiftTheme.node) { model.noticeMessage = nil }
-        }
+        .frame(maxWidth: 520)
+        .padding(.horizontal, 16)
+        .animation(.snappy(duration: 0.2), value: model.errorMessage)
+        .animation(.snappy(duration: 0.2), value: model.noticeMessage)
     }
-    private func message(_ text: String, icon: String, tint: Color, dismiss: @escaping () -> Void) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            Label(text, systemImage: icon).font(.callout).foregroundStyle(tint)
-                .fixedSize(horizontal: false, vertical: true)
-            Spacer(minLength: 0)
-            Button(action: dismiss) { Image(systemName: "xmark").font(.caption) }
-                .buttonStyle(.plain).help("Dismiss message")
-        }.padding(12).background(tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 8))
+
+    private func toast(_ text: String, icon: String, tint: Color, dismiss: @escaping () -> Void) -> some View {
+        HStack(alignment: .top, spacing: 10) {
+            Image(systemName: icon).foregroundStyle(tint).padding(.top, 1)
+            Text(text).font(.callout).lineLimit(3).help(text)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            Button(action: dismiss) {
+                Image(systemName: "xmark").font(.caption.weight(.semibold))
+                    .frame(width: 18, height: 18).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).foregroundStyle(.secondary).help("Dismiss")
+        }
+        .padding(.horizontal, 12).padding(.vertical, 10)
+        .background(.regularMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DiskSiftTheme.hairline, lineWidth: 1))
+        .shadow(color: .black.opacity(0.12), radius: 10, y: 3)
+        .transition(.move(edge: .top).combined(with: .opacity))
     }
 }
 
@@ -232,7 +224,7 @@ struct ReviewSearchField: View {
             }
         }.padding(.horizontal, 10).padding(.vertical, 7)
             .background(.background.secondary, in: RoundedRectangle(cornerRadius: 8))
-            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(focused ? DiskSiftTheme.node : Color.primary.opacity(0.1), lineWidth: 1))
+            .overlay(RoundedRectangle(cornerRadius: 8).strokeBorder(focused ? DiskSiftTheme.accent : Color.primary.opacity(0.1), lineWidth: 1))
             .background { Button("Find") { focused = true }.keyboardShortcut("f").hidden() }
             .onExitCommand { text = "" }
     }

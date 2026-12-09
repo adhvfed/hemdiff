@@ -1,99 +1,37 @@
-import SwiftUI
 import AppKit
-
-enum AppDestination: String, CaseIterable, Identifiable {
-    case overview
-    case reclaim
-    case files
-    case trash
-    case locations
-
-    var id: String { rawValue }
-
-    var title: String {
-        switch self {
-        case .overview: "Storage"
-        case .reclaim: "Cleanup"
-        case .files: "Files"
-        case .trash: "Trash"
-        case .locations: "Scan Locations"
-        }
-    }
-
-    var icon: String {
-        switch self {
-        case .overview: "chart.bar.xaxis"
-        case .reclaim: "shippingbox"
-        case .files: "doc.on.doc"
-        case .trash: "trash"
-        case .locations: "folder.badge.gearshape"
-        }
-    }
-}
+import SwiftUI
 
 struct RootView: View {
-    @Environment(\.controlActiveState) private var controlState
     @EnvironmentObject private var model: AppModel
     @StateObject private var fileReview = FileReviewModel()
 
     var body: some View {
         NavigationSplitView {
             List(AppDestination.allCases, selection: $model.destination) { item in
-                HStack {
-                    Label {
-                        Text(item.title).foregroundStyle(model.destination == item && controlState != .inactive ? Color.white : Color.primary)
-                    } icon: {
-                        Image(systemName: item.icon).foregroundStyle(model.destination == item && controlState != .inactive ? Color.white : DiskSiftTheme.node)
-                    }
-                    Spacer(minLength: 4)
-                    if item == .reclaim && !model.snapshot.artifacts.isEmpty {
-                        Text(ByteText.compact(model.snapshot.artifactBytes)).font(.caption2).foregroundStyle(.secondary).monospacedDigit()
-                    }
-                }
+                Label(item.title, systemImage: item.icon)
+                    .badge(badge(for: item))
                     .tag(item)
-                    .padding(.vertical, 3)
             }
-            .safeAreaInset(edge: .top) {
-                VStack(alignment: .leading, spacing: 9) {
-                    HStack(spacing: 10) {
-                        Image("BrandMark").resizable().scaledToFit().frame(width: 34, height: 34)
-                        Text("Hemdiff").font(.system(size: 19, weight: .semibold, design: .rounded)).tracking(-0.5)
-                        Spacer()
-                    }
-                    Text(verbatim: HemdiffBrand.sidebarTagline)
-                        .font(.system(size: 12, weight: .medium)).foregroundStyle(.secondary)
-                        .lineSpacing(2).fixedSize(horizontal: false, vertical: true)
-                        .accessibilityLabel(HemdiffBrand.tagline)
-                }.padding(.horizontal, 18).padding(.vertical, 16)
+            .safeAreaInset(edge: .top, spacing: 0) {
+                HStack(spacing: 9) {
+                    Image("BrandMark").resizable().scaledToFit().frame(width: 26, height: 26)
+                    Text("Hemdiff").font(.system(size: 17, weight: .semibold, design: .rounded))
+                    Spacer()
+                }
+                .padding(.horizontal, 16).padding(.top, 6).padding(.bottom, 12)
+                .help(HemdiffBrand.tagline)
             }
-            .navigationSplitViewColumnWidth(min: 184, ideal: 206)
-            .safeAreaInset(edge: .bottom) {
-                SidebarStatus()
-                    .padding(12)
-            }
+            .safeAreaInset(edge: .bottom, spacing: 0) { ScanStatus() }
+            .navigationSplitViewColumnWidth(min: 180, ideal: 200, max: 260)
         } detail: {
             Group {
-                switch model.destination ?? .overview {
-                case .overview:
-                    OverviewView(openReclaim: { model.destination = .reclaim }, openFiles: { kind in
-                        fileReview.kinds = kind.map { [$0] } ?? []
-                        fileReview.search = ""
-                        fileReview.order = .size
-                        model.destination = .files
-                    }, openTrash: { model.destination = .trash }, openFile: { item in
-                        fileReview.kinds = []
-                        fileReview.search = item.path
-                        fileReview.order = .size
-                        model.destination = .files
-                    })
-                case .reclaim:
-                    ReclaimView()
+                switch model.destination ?? .cleanup {
+                case .cleanup:
+                    CleanupView()
                 case .files:
-                    FilesView(review: fileReview, openLocations: { model.destination = .locations })
+                    FilesView(review: fileReview)
                 case .trash:
                     TrashView()
-                case .locations:
-                    LocationsView()
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -101,6 +39,9 @@ struct RootView: View {
                 Color(nsColor: .windowBackgroundColor)
                     .ignoresSafeArea()
             }
+            // The messages float above the page. A message never takes part in the layout,
+            // so a long one cannot change the size of the window.
+            .overlay(alignment: .top) { MessageToasts().padding(.top, 8) }
         }
         .onChange(of: model.removedContentPaths) { _, paths in
             let checked = Set(fileReview.checked.keys.filter { file in
@@ -108,69 +49,86 @@ struct RootView: View {
             })
             fileReview.removeChecked(checked)
         }
+        .onAppear { model.scanIfOutdated() }
         .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
-            Task { await model.reconcileKnownRemovals(visiblePaths: fileReview.items.map(\.path)) }
+            Task {
+                await model.reconcileKnownRemovals(visiblePaths: fileReview.items.map(\.path))
+                model.scanIfOutdated()
+            }
         }
         .sheet(isPresented: $model.isShowingSetup) {
             SetupWizard().environmentObject(model).interactiveDismissDisabled()
         }
-        .tint(DiskSiftTheme.node)
+        .tint(DiskSiftTheme.accent)
         .buttonStyle(HemdiffButtonStyle())
-        .toolbar {
-            ToolbarItem(placement: .principal) {
-                Text(model.isScanning ? "Scanning…" : "\(model.scanRoots.count) scan locations")
-                    .font(.caption).foregroundStyle(.secondary)
-            }
-            if model.destination != .overview {
-            ToolbarItem(placement: .primaryAction) {
-                Button {
-                    model.isScanning ? model.cancelScan() : model.startScan()
-                } label: {
-                    Label(
-                        model.isScanning ? "Cancel Scan" : "Scan Now",
-                        systemImage: model.isScanning ? "stop.fill" : "arrow.clockwise"
-                    )
-                }
-                .help(model.isScanning ? "Cancel the current scan" : "Scan configured locations")
-                .disabled(model.isBusy && !model.isScanning)
-            }
-            }
+    }
+
+    private func badge(for item: AppDestination) -> Text? {
+        switch item {
+        case .cleanup:
+            let bytes = model.freeableBytes
+            return bytes > 0 ? Text(ByteText.compact(bytes)) : nil
+        case .trash:
+            return model.trashSnapshot.hasEstimate && model.trashSnapshot.bytes > 0
+                ? Text(ByteText.compact(model.trashSnapshot.bytes)) : nil
+        case .files:
+            return nil
         }
     }
 }
 
-private struct SidebarStatus: View {
+/// The foot of the sidebar: when the disk was last checked, and the buttons to check again
+/// and to open Settings.
+private struct ScanStatus: View {
     @EnvironmentObject private var model: AppModel
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 9) {
-            if let volume = model.volume {
-                HStack {
-                    Text(ByteText.compact(volume.availableBytes)).font(.callout.weight(.semibold)).monospacedDigit()
-                    Text("free").font(.caption).foregroundStyle(.secondary)
-                }
-                GeometryReader { proxy in
-                    Capsule().fill(.primary.opacity(0.08))
-                    Capsule().fill(DiskSiftTheme.node).frame(width: proxy.size.width * volume.usedFraction)
-                }.frame(height: 4).accessibilityLabel("\(Int(volume.usedFraction * 100)) percent used")
+        HStack(spacing: 8) {
+            if model.isScanning {
+                ProgressView().controlSize(.small)
             }
-            if let progress = model.scanProgress {
-                Text(progress.summary)
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-                    .monospacedDigit()
-            } else if model.snapshot.finishedAt != .distantPast {
-                Text("Updated \(model.snapshot.finishedAt.formatted(.relative(presentation: .named)))")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
-            } else {
-                Text("Not scanned yet")
-                    .font(.caption2)
-                    .foregroundStyle(.secondary)
+            VStack(alignment: .leading, spacing: 1) {
+                Text(title).font(.caption.weight(.medium)).lineLimit(1)
+                Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1).monospacedDigit()
             }
+            Spacer(minLength: 4)
+            Button {
+                model.isScanning ? model.cancelScan() : model.startScan()
+            } label: {
+                Image(systemName: model.isScanning ? "xmark" : "arrow.clockwise")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 24, height: 24).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).foregroundStyle(.secondary)
+            .disabled(!model.isScanning && (model.isCleanupBlocked || model.isReviewingDeletion))
+            .help(model.isScanning ? "Stop the scan" : "Scan again")
+            .keyboardShortcut("r", modifiers: .command)
+            SettingsLink {
+                Image(systemName: "gearshape")
+                    .font(.system(size: 12, weight: .semibold))
+                    .frame(width: 24, height: 24).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).foregroundStyle(.secondary)
+            .help("Settings and scan locations")
         }
-        .frame(maxWidth: .infinity, alignment: .leading)
-        .padding(12)
-        .background(.thinMaterial, in: RoundedRectangle(cornerRadius: 10))
+        .padding(.horizontal, 14).padding(.vertical, 10)
+        .overlay(alignment: .top) { Divider() }
+    }
+
+    private var title: String {
+        if model.isScanning { return "Scanning…" }
+        if model.snapshot.finishedAt == .distantPast { return "Not scanned yet" }
+        return "Scanned \(model.snapshot.finishedAt.formatted(.relative(presentation: .numeric, unitsStyle: .narrow)))"
+    }
+
+    private var detail: String {
+        if let progress = model.scanProgress {
+            return progress.filesClassified > 0
+                ? "\(progress.filesClassified.formatted()) files"
+                : "\(progress.artifactsFound.formatted()) folders"
+        }
+        if model.isScanning { return "Stopping…" }
+        let count = model.scanRoots.count
+        return count == 0 ? "Projects found by Spotlight" : "\(count) scan \(count == 1 ? "location" : "locations")"
     }
 }

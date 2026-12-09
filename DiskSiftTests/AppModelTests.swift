@@ -40,7 +40,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
         XCTAssertEqual(try Data(contentsOf: source), sourceBytes)
         XCTAssertTrue(FileManager.default.fileExists(atPath: manifest.path))
-        XCTAssertNil(model.pendingQuickCleanup)
+        XCTAssertNil(model.review)
         XCTAssertFalse(model.isReviewingDeletion)
         XCTAssertFalse(model.isBusy)
         XCTAssertFalse(model.snapshot.artifacts.contains { $0.id == artifact.id })
@@ -91,7 +91,7 @@ final class AppModelTests: XCTestCase {
         defer { model.cancelScan() }
         model.startScan()
         model.requestCleanup(snapshot.artifacts)
-        XCTAssertEqual(model.pendingQuickCleanup, snapshot.artifacts)
+        XCTAssertEqual(model.review?.artifacts, snapshot.artifacts)
         XCTAssertNil(model.errorMessage)
         XCTAssertFalse(model.isCleanupBlocked)
         async let firstReview = model.prepareCleanup(snapshot.artifacts)
@@ -101,7 +101,7 @@ final class AppModelTests: XCTestCase {
         XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
         XCTAssertFalse(model.isCleanupBlocked)
         await model.reclaimReviewed(plan)
-        XCTAssertFalse(model.isScanning)
+        XCTAssertTrue(model.isScanning, "The scan that the cleanup stopped must start again")
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
         XCTAssertTrue(model.snapshot.artifacts.isEmpty)
         XCTAssertTrue(try XCTUnwrap(fixture.store.load()).artifacts.isEmpty)
@@ -123,15 +123,15 @@ final class AppModelTests: XCTestCase {
         let model = fixture.model()
         model.isShowingSetup = true
         model.requestQuickCleanup()
-        XCTAssertNil(model.pendingQuickCleanup)
+        XCTAssertNil(model.review)
         model.isShowingSetup = false
         model.requestQuickCleanup()
-        XCTAssertEqual(model.destination, .reclaim)
-        XCTAssertEqual(model.pendingQuickCleanup, snapshot.artifacts)
+        XCTAssertEqual(model.destination, .cleanup)
+        XCTAssertEqual(model.review?.artifacts, snapshot.artifacts)
         XCTAssertTrue(model.isReviewingDeletion)
         XCTAssertTrue(FileManager.default.fileExists(atPath: target.path))
         model.deselectAll()
-        XCTAssertEqual(model.pendingQuickCleanup, snapshot.artifacts)
+        XCTAssertEqual(model.review?.artifacts, snapshot.artifacts)
         model.startScan()
         XCTAssertFalse(model.isScanning)
     }
@@ -141,9 +141,9 @@ final class AppModelTests: XCTestCase {
         defer { fixture.remove() }
         let model = fixture.model()
         model.requestQuickCleanup()
-        XCTAssertNil(model.pendingQuickCleanup)
+        XCTAssertNil(model.review)
         XCTAssertFalse(model.isReviewingDeletion)
-        XCTAssertEqual(model.destination, .overview)
+        XCTAssertEqual(model.destination, .cleanup)
     }
 
     func testMenuBarReviewStaysInPanelAndCancellingAllowsScan() throws {
@@ -160,12 +160,12 @@ final class AppModelTests: XCTestCase {
         model.destination = .files
         model.requestQuickCleanup(navigateToCleanup: false)
         XCTAssertEqual(model.destination, .files)
-        XCTAssertEqual(model.pendingQuickCleanup, snapshot.artifacts)
+        XCTAssertEqual(model.review?.artifacts, snapshot.artifacts)
         XCTAssertTrue(model.isMenuBarCleanupReview)
         XCTAssertTrue(model.isReviewingDeletion)
         XCTAssertFalse(model.isPreparingCleanup, "Opening the review must not scan descendants")
         model.cancelCleanupReview()
-        XCTAssertNil(model.pendingQuickCleanup)
+        XCTAssertNil(model.review)
         XCTAssertFalse(model.isReviewingDeletion)
         model.startScan()
         XCTAssertTrue(model.isScanning)
@@ -207,11 +207,11 @@ final class AppModelTests: XCTestCase {
         controller.install(model: model, openMainWindow: { XCTFail("Cleanup must stay in the panel") })
         model.requestCleanup([artifact], navigateToCleanup: false)
         controller.popoverDidClose(Notification(name: NSPopover.didCloseNotification))
-        XCTAssertNil(model.pendingQuickCleanup)
+        XCTAssertNil(model.review)
         XCTAssertFalse(model.isReviewingDeletion)
         model.requestCleanup([artifact])
         controller.popoverDidClose(Notification(name: NSPopover.didCloseNotification))
-        XCTAssertEqual(model.pendingQuickCleanup, [artifact])
+        XCTAssertEqual(model.review?.artifacts, [artifact])
         XCTAssertTrue(model.isReviewingDeletion)
     }
 
@@ -235,7 +235,7 @@ final class AppModelTests: XCTestCase {
         }
     }
 
-    private func waitForScan(_ model: AppModel) async throws {
+    func waitForScan(_ model: AppModel) async throws {
         let deadline = Date().addingTimeInterval(5)
         while model.isScanning && Date() < deadline {
             try await Task.sleep(for: .milliseconds(10))
@@ -245,7 +245,7 @@ final class AppModelTests: XCTestCase {
 }
 
 @MainActor
-private final class ModelFixture {
+final class ModelFixture {
     let url: URL
     let suite = "DiskSiftModelTests-\(UUID().uuidString)"
     let defaults: UserDefaults
@@ -260,9 +260,14 @@ private final class ModelFixture {
     }
 
     func model(locator: ProjectLocator = ProjectLocator(indexedPaths: { _ in [] }),
+               indexDirectory: URL? = nil,
+               fileOperations: FileOperations = FileOperations(),
                startsAutomatically: Bool = false) -> AppModel {
-        AppModel(scanner: ArtifactScanner(locator: locator),
+        var scanner = ArtifactScanner(locator: locator)
+        if let indexDirectory { scanner.indexDirectory = indexDirectory }
+        return AppModel(scanner: scanner,
                  snapshotStore: store, cleanup: InteractiveCleanup(quietInterval: 0),
+                 fileOperations: fileOperations,
                  homeDirectory: url, defaults: defaults, startsAutomatically: startsAutomatically)
     }
 

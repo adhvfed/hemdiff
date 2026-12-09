@@ -14,17 +14,6 @@ struct TrashView: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                Text("Trash").font(.system(size: 30, weight: .bold, design: .rounded)).tracking(-0.6)
-                Spacer()
-                Button { Task { await model.refreshTrash() } } label: { Label("Refresh", systemImage: "arrow.clockwise") }
-                    .disabled(model.isBusy)
-                Button("Open in Finder") { NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")) }
-            }
-            SpaceHero(title: "Estimated space to recover", bytes: trash.bytes,
-                      subtitle: trash.hasEstimate ? "\(trash.items.count.formatted()) \(trash.items.count == 1 ? "item" : "items") in Trash" : "Access needed to measure Trash", color: DiskSiftTheme.rust,
-                      isAvailable: trash.hasEstimate)
-            ModelMessages()
             if !trash.unavailableRoots.isEmpty {
                 HStack(alignment: .top, spacing: 14) {
                     Image(systemName: "lock.shield").font(.title2).foregroundStyle(.orange)
@@ -51,7 +40,12 @@ struct TrashView: View {
                     Picker("Sort", selection: $order) {
                         ForEach(FileOrder.allCases, id: \.self) { Text($0.rawValue).tag($0) }
                     }.frame(width: 145)
-                    Button("Check Visible") { checked.formUnion(visible.map(\.path)) }.disabled(visible.isEmpty)
+                    .labelsHidden()
+                    Button("Check All") { checked.formUnion(visible.map(\.path)) }.disabled(visible.isEmpty)
+                    Button { Task { await model.refreshTrash() } } label: { Image(systemName: "arrow.clockwise") }
+                        .disabled(model.isLoadingTrash || model.isManagingFiles).help("Measure the Trash again")
+                    Button { NSWorkspace.shared.open(FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".Trash")) } label: { Image(systemName: "arrow.up.forward.square") }
+                        .help("Open the Trash in Finder")
                 }
                 FileItemTable(items: visible, focused: $focused, checked: checked, toggle: toggle, toggleFocused: {
                     let items = visible.filter { focused.contains($0.path) }
@@ -65,7 +59,7 @@ struct TrashView: View {
             }
             if trash.errorsSkipped > 0 { Text("\(trash.errorsSkipped) items couldn’t be measured.").font(.caption).foregroundStyle(.orange) }
         }
-        .padding(24)
+        .padding(.horizontal, 24).padding(.vertical, 18)
         .safeAreaInset(edge: .bottom, spacing: 0) {
             HStack(spacing: 14) {
                 Image(systemName: "trash").font(.title2).foregroundStyle(DiskSiftTheme.rust)
@@ -78,14 +72,16 @@ struct TrashView: View {
                 if !checked.isEmpty {
                     Button("Clear") { checked.removeAll() }
                     Button("Delete Checked…") { confirmation = FileConfirmation(items: trash.items.filter { checked.contains($0.path) }, permanent: true) }
-                        .disabled(model.isBusy)
+                        .disabled(model.isCleanupBlocked)
                 }
                 Button("Empty Trash…") { confirmation = FileConfirmation(items: trash.items, permanent: true) }
                     .buttonStyle(HemdiffButtonStyle(emphasis: .destructive))
-                    .disabled(trash.items.isEmpty || model.isBusy)
+                    .disabled(trash.items.isEmpty || model.isCleanupBlocked)
             }.padding(.horizontal, 28).padding(.vertical, 18).background(.bar).overlay(alignment: .top) { Divider() }
         }
         .navigationTitle("Trash")
+        .navigationSubtitle(trash.hasEstimate
+            ? "\(trash.items.count.formatted()) \(trash.items.count == 1 ? "item" : "items") · \(ByteText.compact(trash.bytes))" : "")
         .task { await model.refreshTrash() }
         .onChange(of: trash.items.map(\.path)) { _, paths in checked.formIntersection(Set(paths)) }
         .sheet(item: $confirmation) { pending in

@@ -4,7 +4,7 @@ import SwiftUI
 struct FilesView: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var review: FileReviewModel
-    let openLocations: () -> Void
+    @Environment(\.openSettings) private var openSettings
     @State private var confirmation: FileConfirmation?
     @State private var preview: ContentItem?
     @State private var checkedOnly = false
@@ -19,25 +19,15 @@ struct FilesView: View {
     var body: some View {
         GeometryReader { geometry in
             VStack(alignment: .leading, spacing: 18) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("Files").font(.system(size: 30, weight: .bold, design: .rounded)).tracking(-0.6)
-                    Text("\(inventory.count.formatted()) items · \(ByteText.string(inventory.allocatedBytes))")
-                        .font(.callout).foregroundStyle(.secondary)
-                    Spacer()
-                    if geometry.size.width > 1050 {
-                        Toggle(isOn: $showInspector) { Image(systemName: "sidebar.right") }
-                            .toggleStyle(.button).help("Show preview inspector")
-                    } else {
-                        Button { preview = focusedItem } label: { Image(systemName: "eye") }
-                            .disabled(focusedItem == nil).help("Preview selected file")
-                    }
-                    Button("Scan Locations", action: openLocations)
-                }
-                ModelMessages()
                 if let error = review.error { StatusMessage(text: error, systemImage: "exclamationmark.triangle", tint: .orange) }
                 if inventory.count == 0 {
-                    ContentUnavailableView("No files scanned", systemImage: "doc.on.doc", description: Text("Add a folder in Scan Locations, then scan."))
-                        .frame(maxWidth: .infinity, maxHeight: .infinity)
+                    VStack(spacing: 4) {
+                        ReviewEmptyState(
+                            title: model.isScanning ? "Looking for large files…" : "No files scanned yet",
+                            detail: "Large Files looks in your scan locations. Add a folder such as Downloads, then scan.",
+                            icon: "doc.on.doc", fillsSpace: false)
+                        Button("Scan Locations…") { openSettings() }
+                    }.frame(maxWidth: .infinity, maxHeight: .infinity)
                 } else {
                     HStack(alignment: .top, spacing: 20) {
                         if geometry.size.width > 760 { categoryList.frame(width: 190) }
@@ -54,7 +44,14 @@ struct FilesView: View {
                                 ReviewSearchField(placeholder: "Search name or path", text: $review.search)
                                 Picker("Sort", selection: $review.order) {
                                     ForEach(FileOrder.allCases, id: \.self) { Text($0.rawValue).tag($0) }
-                                }.frame(width: 140)
+                                }.labelsHidden().frame(width: 110)
+                                if geometry.size.width > 1050 {
+                                    Toggle(isOn: $showInspector) { Image(systemName: "sidebar.right") }
+                                        .toggleStyle(.button).help("Show the preview beside the list")
+                                } else {
+                                    Button { preview = focusedItem } label: { Image(systemName: "eye") }
+                                        .disabled(focusedItem == nil).help("Preview the selected file")
+                                }
                             }
                             FileItemTable(items: checkedOnly ? review.checkedItems : review.items,
                                           focused: $review.focused, checked: Set(review.checked.keys),
@@ -84,10 +81,11 @@ struct FilesView: View {
                     }
                 }
             }
-            .padding(24)
+            .padding(.horizontal, 24).padding(.vertical, 18)
         }
         .safeAreaInset(edge: .bottom, spacing: 0) { selectionTray }
-        .navigationTitle("Files")
+        .navigationTitle("Large Files")
+        .navigationSubtitle(inventory.count == 0 ? "" : "\(inventory.count.formatted()) items · \(ByteText.compact(inventory.allocatedBytes))")
         .background {
             Button("Preview Selected File") { preview = focusedItem }
                 .keyboardShortcut("y", modifiers: .command).disabled(focusedItem == nil).hidden()
@@ -121,7 +119,7 @@ struct FilesView: View {
                         Text("All categories").font(.callout.weight(.medium))
                         Spacer()
                     }.padding(12).contentShape(Rectangle())
-                }.buttonStyle(.plain).foregroundStyle(DiskSiftTheme.node)
+                }.buttonStyle(.plain).foregroundStyle(DiskSiftTheme.accent)
                 ForEach(inventory.summaries) { summary in
                     Button {
                         if review.kinds.contains(summary.kind) { review.kinds.remove(summary.kind) }
@@ -163,7 +161,7 @@ struct FilesView: View {
 
     private var selectionSummary: some View {
         HStack(spacing: 12) {
-            Image(systemName: "checkmark.circle.fill").font(.title2).foregroundStyle(DiskSiftTheme.node)
+            Image(systemName: "checkmark.circle.fill").font(.title2).foregroundStyle(DiskSiftTheme.accent)
             VStack(alignment: .leading, spacing: 3) {
                 Text("\(review.checked.count) checked · \(ByteText.string(review.checkedBytes))").font(.callout.weight(.semibold)).monospacedDigit()
                 Text("↑ ↓ navigate · Space check · ⌘Y preview · Git-tracked files protected").font(.caption).foregroundStyle(.secondary)
@@ -186,8 +184,8 @@ struct FilesView: View {
                 }
             } label: { Image(systemName: "ellipsis.circle") }.menuStyle(.borderlessButton).frame(width: 28)
             Button("Move to Trash…") { confirmation = FileConfirmation(items: review.checkedItems, permanent: false) }
-                .buttonStyle(HemdiffButtonStyle(emphasis: .primary)).tint(DiskSiftTheme.node)
-                .disabled(review.checked.isEmpty || model.isBusy)
+                .buttonStyle(HemdiffButtonStyle(emphasis: .primary)).tint(DiskSiftTheme.accent)
+                .disabled(review.checked.isEmpty || model.isCleanupBlocked)
                 .keyboardShortcut(.delete, modifiers: .command)
         }
     }

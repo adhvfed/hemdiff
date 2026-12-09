@@ -37,6 +37,8 @@ struct ProjectDiscovery: Sendable {
     let errorsSkipped: Int
     var repositoryRoots: [URL] = []
     var content = ContentInventory()
+    /// A write to the file index failed, so the index is missing files and must not be used.
+    var contentIndexFailed = false
 }
 
 struct ProjectLocator: Sendable {
@@ -346,7 +348,8 @@ struct ProjectLocator: Sendable {
                 return $0.projectURL.path < $1.projectURL.path
             },
             errorsSkipped: errorsSkipped,
-            content: sink.finishInventory()
+            content: sink.finishInventory(),
+            contentIndexFailed: sink.indexFailed
         )
     }
 
@@ -612,6 +615,7 @@ struct ProjectLocator: Sendable {
         private let progress: @Sendable (ScanProgress) -> Void
         private var totalVisited = 0
         private var lastProgressUptime = -Double.infinity
+        private var didIndexFail = false
 
         init(content: ContentInventoryBuilder, progress: @escaping @Sendable (ScanProgress) -> Void) {
             self.content = content
@@ -637,26 +641,14 @@ struct ProjectLocator: Sendable {
             totalVisited += visitedDelta
             content.errorsSkipped += contentErrors
             if !items.isEmpty {
-                if let index = content.index {
-                    do {
-                        try index.appendBatch(items)
-                        for item in items {
-                            content.record(item)
-                        }
-                    } catch {
-                        for item in items {
-                            do {
-                                try index.append(item)
-                                content.record(item)
-                            } catch {
-                                content.errorsSkipped += 1
-                            }
-                        }
-                    }
-                } else {
-                    for item in items {
-                        content.record(item)
-                    }
+                if let index = content.index, (try? index.appendBatch(items)) == nil {
+                    // A failed write (a full disk) leaves the index without these files.
+                    // Stop writing to it and keep counting in memory.
+                    content.index = nil
+                    didIndexFail = true
+                }
+                for item in items {
+                    content.record(item)
                 }
             }
             if classifiesContent && content.totalCount > 0 {
@@ -681,8 +673,17 @@ struct ProjectLocator: Sendable {
         func recordSingleContent(_ item: ContentItem) throws {
             lock.lock()
             defer { lock.unlock() }
-            try content.index?.append(item)
+            if let index = content.index, (try? index.append(item)) == nil {
+                content.index = nil
+                didIndexFail = true
+            }
             content.record(item)
+        }
+
+        var indexFailed: Bool {
+            lock.lock()
+            defer { lock.unlock() }
+            return didIndexFail
         }
 
         func finishInventory() -> ContentInventory {

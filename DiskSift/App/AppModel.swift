@@ -4,18 +4,40 @@ import Foundation
 
 @MainActor
 final class AppModel: ObservableObject {
+    // MARK: Scan results
+
     @Published private(set) var snapshot: DiskSnapshot
     @Published private(set) var volume: VolumeSnapshot?
     @Published private(set) var isScanning = false
     @Published private(set) var scanProgress: ScanProgress?
-    @Published var destination: AppDestination? = .overview
-    @Published private(set) var pendingQuickCleanup: [Artifact]?
-    @Published private(set) var isMenuBarCleanupReview = false
-    @Published var selectedArtifactIDs = Set<Artifact.ID>()
+    @Published private(set) var scanRoots: [URL]
+
+    // MARK: Navigation and messages
+
+    @Published var destination: AppDestination? = .cleanup
     @Published var errorMessage: String?
     @Published var noticeMessage: String?
-    @Published private(set) var scanRoots: [URL]
+
+    // MARK: Cleanup
+
+    @Published var selectedArtifactIDs = Set<Artifact.ID>()
+    @Published var selectedWorktreeIDs = Set<Worktree.ID>()
+    /// The checked folders while the user is asked to confirm. Nothing is deleted yet.
+    @Published private(set) var review: CleanupReview?
+    /// True when the confirmation is shown in the menu bar panel instead of the main window.
+    @Published private(set) var isMenuBarCleanupReview = false
+    /// The cleanup in progress, or the result of the last one until it is dismissed.
+    @Published private(set) var run: CleanupRun?
     @Published private(set) var reclaimingArtifactIDs = Set<Artifact.ID>()
+    @Published private(set) var isPreparingCleanup = false
+    @Published var isReviewingDeletion = false
+
+    // MARK: Worktrees
+
+    @Published private(set) var worktrees: [Worktree] = []
+    @Published private(set) var isInspectingWorktrees = false
+
+    // MARK: Files and Trash
 
     @Published private(set) var trashSnapshot = TrashSnapshot()
     @Published private(set) var isLoadingTrash = false
@@ -23,51 +45,51 @@ final class AppModel: ObservableObject {
     @Published private(set) var contentRevision = 0
     @Published private(set) var removedContentPaths = Set<String>()
     @Published private(set) var isUpdatingInventory = false
+
+    // MARK: Setup
+
     @Published var isShowingSetup = false
     @Published var setupPage = 0 {
         didSet { defaults.set(setupPage, forKey: "setupPage") }
     }
-    func showSetup() {
-        defaults.set(true, forKey: "setupInProgress")
-        setupPage = 0
-        isShowingSetup = true
-    }
-    func completeSetup(scanRoots: [URL]) {
-        self.scanRoots = ArtifactScanner.normalizedRoots(scanRoots)
-        persistRoots()
-        finishSetup()
+
+    /// Background work of any kind. Use it for a spinner, never to refuse an action.
+    var isBusy: Bool {
+        isUpdatingInventory || isPreparingCleanup || isScanning || isManagingFiles || isLoadingTrash
+            || isDeleting
     }
 
-    func finishSetup(startScan: Bool = true) {
-        defaults.set(true, forKey: "setupCompleted")
-        defaults.set(false, forKey: "setupInProgress")
-        isShowingSetup = false
-        setupPage = 0
-        if startScan && isSnapshotStale { self.startScan() }
-    }
-    @Published var isReviewingDeletion = false
+    /// Something is being deleted or moved right now, so a second delete has to wait.
+    /// A scan does not count: a cleanup stops a running scan and starts it again afterwards.
+    var isCleanupBlocked: Bool { isPreparingCleanup || isManagingFiles || isDeleting }
+
+    var isDeleting: Bool { run?.phase == .deleting || !reclaimingArtifactIDs.isEmpty }
+
     private let fileOperations: FileOperations
-    var isBusy: Bool { isUpdatingInventory || isPreparingCleanup || isScanning || isManagingFiles || isLoadingTrash || !reclaimingArtifactIDs.isEmpty }
-
-    // Read-only background work does not prevent reviewing selected folders.
-    var isCleanupBlocked: Bool { isPreparingCleanup || isManagingFiles || !reclaimingArtifactIDs.isEmpty }
-    private var inventoryWaiters: [CheckedContinuation<Void, Never>] = []
-
     private let scanner: ArtifactScanner
     private let volumeMonitor: VolumeMonitor
     private let snapshotStore: SnapshotStore
     private let cleanup: InteractiveCleanup
-    @Published private(set) var isPreparingCleanup = false
-    private var cleanupPreparationCount = 0
+    private let worktreeInspector: WorktreeInspector
     private let homeDirectory: URL
     private let defaults: UserDefaults
+
+    private var inventoryWaiters: [CheckedContinuation<Void, Never>] = []
+    private var cleanupPreparationCount = 0
     private var scanTask: Task<Void, Never>?
     private var volumeTask: Task<Void, Never>?
+    private var cleanupWorker: Task<ReclaimResult, Never>?
     private var scanGeneration = UUID()
     private var maintainedContentIndex: String?
+    /// A cleanup stopped a running scan. A new scan starts when the cleanup is done.
+    private var owesScan = false
 
+    /// The age at which the window says the results are old.
     static let freshnessInterval: TimeInterval = 6 * 60 * 60
+    /// The age at which opening the window starts a scan on its own.
+    static let automaticScanInterval: TimeInterval = 15 * 60
     private static let rootsDefaultsKey = "scanRootPaths"
+    private static let automaticScanKey = "scansAutomatically"
 
     init(
         scanner: ArtifactScanner = ArtifactScanner(),
@@ -76,6 +98,7 @@ final class AppModel: ObservableObject {
         reclaimer: ArtifactReclaimer = ArtifactReclaimer(),
         cleanup: InteractiveCleanup? = nil,
         fileOperations: FileOperations = FileOperations(),
+        worktreeInspector: WorktreeInspector = WorktreeInspector(),
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         defaults: UserDefaults = .standard,
         startsAutomatically: Bool = true
@@ -85,6 +108,7 @@ final class AppModel: ObservableObject {
         self.snapshotStore = snapshotStore
         self.cleanup = cleanup ?? InteractiveCleanup(validator: reclaimer)
         self.fileOperations = fileOperations
+        self.worktreeInspector = worktreeInspector
         self.homeDirectory = homeDirectory.standardizedFileURL
         self.defaults = defaults
         snapshot = (try? snapshotStore.load()) ?? .empty
@@ -108,16 +132,21 @@ final class AppModel: ObservableObject {
         refreshVolume()
         volumeTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(60))
+                try? await Task.sleep(for: .seconds(20))
                 guard !Task.isCancelled else { break }
                 self?.refreshVolume()
             }
         }
 
+        let referencedIndex = snapshot.content.indexPath
+        Task.detached(priority: .utility) {
+            AppPaths.removeOrphanedIndexes(keeping: referencedIndex)
+        }
+
         Task { [weak self] in
             guard let self else { return }
-            // Cached results stay usable until the developer asks for a scan.
-            // Trash and file-index maintenance belong to their respective views.
+            // A saved result is shown as it is. The window decides when it is old enough
+            // to scan again, and Trash and Files do their own work when they open.
             if self.snapshot.finishedAt == .distantPast {
                 self.startScan()
             }
@@ -129,19 +158,54 @@ final class AppModel: ObservableObject {
         volumeTask?.cancel()
     }
 
+    // MARK: - Setup
+
+    func showSetup() {
+        defaults.set(true, forKey: "setupInProgress")
+        setupPage = 0
+        isShowingSetup = true
+    }
+
+    func completeSetup(scanRoots: [URL]) {
+        self.scanRoots = ArtifactScanner.normalizedRoots(scanRoots)
+        persistRoots()
+        finishSetup()
+    }
+
+    func finishSetup(startScan: Bool = true) {
+        defaults.set(true, forKey: "setupCompleted")
+        defaults.set(false, forKey: "setupInProgress")
+        isShowingSetup = false
+        setupPage = 0
+        if startScan && isSnapshotStale { self.startScan() }
+    }
+
+    // MARK: - Scan
+
     var isSnapshotStale: Bool {
+        !coversCurrentRoots || !snapshot.isFresh(maxAge: Self.freshnessInterval)
+    }
+
+    private var coversCurrentRoots: Bool {
         let expectedRoots = [homeDirectory.path]
             + ArtifactScanner.normalizedRoots(scanRoots).map(\.path)
-        return Set(snapshot.roots) != Set(expectedRoots)
-            || !snapshot.isFresh(maxAge: Self.freshnessInterval)
+        return Set(snapshot.roots) == Set(expectedRoots)
     }
 
-    var selectedArtifacts: [Artifact] {
-        snapshot.artifacts.filter { selectedArtifactIDs.contains($0.id) }
+    var scansAutomatically: Bool {
+        get { defaults.object(forKey: Self.automaticScanKey) == nil || defaults.bool(forKey: Self.automaticScanKey) }
+        set {
+            objectWillChange.send()
+            defaults.set(newValue, forKey: Self.automaticScanKey)
+        }
     }
 
-    var selectedBytes: Int64 {
-        selectedArtifacts.reduce(0) { $0 + $1.allocatedBytes }
+    /// Called when the window opens or the app comes to the front. The saved list stays on
+    /// screen and usable while the new scan runs, so nobody waits for it.
+    func scanIfOutdated(now: Date = Date()) {
+        guard scansAutomatically, !isShowingSetup else { return }
+        guard !coversCurrentRoots || !snapshot.isFresh(at: now, maxAge: Self.automaticScanInterval) else { return }
+        startScan()
     }
 
     func refreshVolume() {
@@ -153,9 +217,10 @@ final class AppModel: ObservableObject {
     }
 
     func startScan() {
-        guard !isBusy, !isReviewingDeletion, !isShowingSetup else { return }
+        guard !isScanning, !isCleanupBlocked, !isReviewingDeletion, !isShowingSetup else { return }
         scanGeneration = UUID()
         isScanning = true
+        owesScan = false
         scanProgress = ScanProgress(
             currentPath: "Finding projects…",
             entriesVisited: 0,
@@ -163,7 +228,6 @@ final class AppModel: ObservableObject {
             bytesMeasured: 0
         )
         errorMessage = nil
-        noticeMessage = nil
 
         let configuration = ScanConfiguration(
             automaticDiscoveryRoot: homeDirectory,
@@ -199,10 +263,13 @@ final class AppModel: ObservableObject {
                         Self.removeManagedIndex(previousIndex)
                     }
                 } catch {
-                    self.errorMessage = "Couldn’t save scan results."
+                    // With a full disk the result cannot be saved. It is still on screen,
+                    // and cleaning up from it is what makes the next save possible.
+                    self.noticeMessage = "The scan finished, but its result could not be saved to disk."
                 }
+                Task { await self.refreshWorktrees() }
             } catch is CancellationError {
-                // Preserve the previous inventory.
+                // Keep the previous result.
             } catch {
                 self?.errorMessage = "Scan stopped: \(error.localizedDescription)"
             }
@@ -211,9 +278,55 @@ final class AppModel: ObservableObject {
 
     func cancelScan() {
         scanTask?.cancel()
-        // Keep the scan slot occupied until discovery and its subprocess exit.
+        // The scan slot stays taken until discovery and its subprocess have exited.
         scanProgress = nil
     }
+
+    // MARK: - Selection
+
+    /// The checked folders, without the ones inside a checked worktree.
+    /// Removing the worktree deletes those, so they must not be counted twice.
+    var selectedArtifacts: [Artifact] {
+        let removedRoots = selectedWorktrees.map(\.path)
+        return snapshot.artifacts.filter { artifact in
+            selectedArtifactIDs.contains(artifact.id)
+                && !removedRoots.contains { PathSafety.contains(path: artifact.path, in: $0) }
+        }
+    }
+
+    var pressure: DiskPressure { volume.map(DiskPressure.init) ?? .fine }
+
+    /// How much each category of the Clean Up list can free.
+    /// Build output inside a removable worktree counts as build output, not as worktree.
+    func freeableBytes(_ category: CleanupCategory) -> Int64 {
+        switch category {
+        case .buildOutput, .caches:
+            return snapshot.artifacts.lazy
+                .filter { $0.kind.category == category }
+                .reduce(0) { $0 + $1.allocatedBytes }
+        case .worktrees:
+            let removable = worktrees.filter(\.isRemovable)
+            let inside = snapshot.artifacts.lazy
+                .filter { artifact in removable.contains { PathSafety.contains(path: artifact.path, in: $0.path) } }
+                .reduce(Int64(0)) { $0 + $1.allocatedBytes }
+            return max(0, removable.reduce(0) { $0 + $1.allocatedBytes } - inside)
+        }
+    }
+
+    var freeableBytes: Int64 {
+        CleanupCategory.allCases.reduce(0) { $0 + freeableBytes($1) }
+    }
+
+    var selectedWorktrees: [Worktree] {
+        worktrees.filter { selectedWorktreeIDs.contains($0.id) && $0.isRemovable }
+    }
+
+    var selectedBytes: Int64 {
+        selectedArtifacts.reduce(0) { $0 + $1.allocatedBytes }
+            + selectedWorktrees.reduce(0) { $0 + $1.allocatedBytes }
+    }
+
+    var selectedCount: Int { selectedArtifacts.count + selectedWorktrees.count }
 
     func toggleSelection(_ artifact: Artifact) {
         if selectedArtifactIDs.contains(artifact.id) {
@@ -223,44 +336,84 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func toggleSelection(_ worktree: Worktree) {
+        guard worktree.isRemovable else { return }
+        if selectedWorktreeIDs.contains(worktree.id) {
+            selectedWorktreeIDs.remove(worktree.id)
+        } else {
+            selectedWorktreeIDs.insert(worktree.id)
+        }
+    }
+
     func select(_ artifacts: [Artifact]) {
         selectedArtifactIDs.formUnion(artifacts.map(\.id))
     }
 
-    func deselectAll() {
-        selectedArtifactIDs.removeAll()
+    func select(_ worktrees: [Worktree]) {
+        selectedWorktreeIDs.formUnion(worktrees.filter(\.isRemovable).map(\.id))
     }
 
+    func deselect(_ artifacts: [Artifact]) {
+        selectedArtifactIDs.subtract(artifacts.map(\.id))
+    }
+
+    func deselect(_ worktrees: [Worktree]) {
+        selectedWorktreeIDs.subtract(worktrees.map(\.id))
+    }
+
+    func deselectAll() {
+        selectedArtifactIDs.removeAll()
+        selectedWorktreeIDs.removeAll()
+    }
+
+    // MARK: - Cleanup review
+
     func requestQuickCleanup(navigateToCleanup: Bool = true) {
-        guard !isCleanupBlocked, !isReviewingDeletion, !isShowingSetup, !snapshot.artifacts.isEmpty else { return }
+        guard !isCleanupBlocked, !isReviewingDeletion, !isShowingSetup else { return }
         requestCleanup(snapshot.artifacts.sorted { $0.allocatedBytes > $1.allocatedBytes },
+                       worktrees: worktrees.filter(\.isRemovable),
                        navigateToCleanup: navigateToCleanup)
     }
 
-    func requestCleanup(_ artifacts: [Artifact], navigateToCleanup: Bool = true) {
+    func requestCleanup(_ artifacts: [Artifact], worktrees: [Worktree] = [], navigateToCleanup: Bool = true) {
         guard !isCleanupBlocked, !isReviewingDeletion, !isShowingSetup else {
-            errorMessage = "Another file operation is in progress."
+            errorMessage = "Wait for the current cleanup to finish."
             return
         }
-        guard !artifacts.isEmpty else { return }
+        let removable = worktrees.filter(\.isRemovable)
+        // Removing a worktree deletes the build output inside it.
+        let review = CleanupReview(
+            artifacts: artifacts.filter { artifact in
+                !removable.contains { PathSafety.contains(path: artifact.path, in: $0.path) }
+            },
+            worktrees: removable
+        )
+        guard !review.isEmpty else { return }
+        if run?.phase == .finished { run = nil }
         isReviewingDeletion = true
         isMenuBarCleanupReview = !navigateToCleanup
-        if navigateToCleanup { destination = .reclaim }
-        pendingQuickCleanup = artifacts
+        if navigateToCleanup { destination = .cleanup }
+        self.review = review
+    }
+
+    /// Opens the confirmation for everything that is checked.
+    func requestCleanupOfSelection() {
+        requestCleanup(selectedArtifacts.sorted { $0.allocatedBytes > $1.allocatedBytes },
+                       worktrees: selectedWorktrees.sorted { $0.allocatedBytes > $1.allocatedBytes })
     }
 
     func cancelCleanupReview() {
-        pendingQuickCleanup = nil
+        review = nil
         isReviewingDeletion = false
         isMenuBarCleanupReview = false
     }
 
     func prepareCleanup(_ artifacts: [Artifact], allowingActiveOutput: Bool = false) async throws -> InteractiveCleanupPlan {
-        guard !isManagingFiles, reclaimingArtifactIDs.isEmpty else {
-            throw AgentServiceError.refused("Another file operation is in progress.")
+        guard !isManagingFiles, !isDeleting else {
+            throw AgentServiceError.refused("Wait for the current cleanup to finish.")
         }
-        // A sheet task can restart before its cancelled worker has exited.
-        // Both checks are read-only; do not make the new review refuse itself.
+        // The confirmation can restart its check before the cancelled one has exited.
+        // Both only read, so the new one must not be refused because of the old one.
         cleanupPreparationCount += 1
         isPreparingCleanup = true
         defer {
@@ -268,7 +421,7 @@ final class AppModel: ObservableObject {
             isPreparingCleanup = cleanupPreparationCount > 0
         }
         let service = cleanup
-        let worker = Task.detached(priority: .utility) {
+        let worker = Task.detached(priority: .userInitiated) {
             try service.prepare(artifacts, allowingActiveOutput: allowingActiveOutput, cancelled: { Task.isCancelled })
         }
         return try await withTaskCancellationHandler {
@@ -276,50 +429,201 @@ final class AppModel: ObservableObject {
         } onCancel: { worker.cancel() }
     }
 
+    // MARK: - Cleanup run
+
     func reclaimReviewed(_ plan: InteractiveCleanupPlan) async {
+        await delete(plan, worktrees: [])
+    }
+
+    /// Deletes the confirmed folders and removes the confirmed worktrees.
+    /// `run` is published while this works, so the window shows the space freed so far.
+    func delete(_ plan: InteractiveCleanupPlan?, worktrees confirmedWorktrees: [Worktree]) async {
         guard !isCleanupBlocked else {
-            errorMessage = "Another file operation is in progress."
+            errorMessage = "Wait for the current cleanup to finish."
             return
         }
-        let artifactIDs = Set(plan.artifacts.map(\.id))
+        let artifacts = plan?.artifacts ?? []
+        guard !artifacts.isEmpty || !confirmedWorktrees.isEmpty else { return }
+        let artifactIDs = Set(artifacts.map(\.id))
         reclaimingArtifactIDs.formUnion(artifactIDs)
         cancelCleanupReview()
-        defer { reclaimingArtifactIDs.subtract(artifactIDs) }
         errorMessage = nil
         noticeMessage = nil
-        // Reserve cleanup before yielding. Stop discovery so it cannot publish an
-        // inventory captured before deletion, and let existing index writes finish.
-        cancelScan()
+        refreshVolume()
+        var current = CleanupRun(
+            itemCount: artifacts.count + confirmedWorktrees.count,
+            expectedBytes: artifacts.reduce(0) { $0 + $1.allocatedBytes }
+                + confirmedWorktrees.reduce(0) { $0 + $1.allocatedBytes }
+        )
+        current.freeBytesBefore = volume?.availableBytes
+        run = current
+
+        // A scan that started before the delete would publish folders that are gone.
+        await pauseInventoryWork()
+
+        var removedPaths: [String] = []
+        if let plan {
+            let result = await execute(plan, updating: &current)
+            let removed = artifacts.filter { result.reclaimedIDs.contains($0.id) }
+            removedPaths += removed.map(\.path)
+            current.removedCount = removed.count
+            current.removedBytes = result.reclaimedBytes
+            current.keptRepositories = result.keptRepositories
+            current.failures = artifacts.compactMap { artifact in
+                result.failures[artifact.id].map {
+                    CleanupFailure(id: artifact.id, path: artifact.path, message: Self.plainReason($0, path: artifact.path))
+                }
+            }
+            current.wasStopped = cleanupWorker?.isCancelled ?? false
+            cleanupWorker = nil
+            removeFromSnapshot(result.reclaimedIDs)
+            reclaimingArtifactIDs.subtract(artifactIDs)
+            run = current
+        }
+
+        if !current.wasStopped {
+            for worktree in confirmedWorktrees {
+                current.currentPath = worktree.path
+                run = current
+                switch await worktreeInspector.remove(worktree) {
+                case .success(let bytes):
+                    current.removedCount += 1
+                    current.removedBytes += bytes
+                    removedPaths.append(worktree.path)
+                    worktrees.removeAll { $0.id == worktree.id }
+                    selectedWorktreeIDs.remove(worktree.id)
+                    removeFromSnapshot(Set(
+                        snapshot.artifacts
+                            .filter { PathSafety.contains(path: $0.path, in: worktree.path) }
+                            .map(\.id)
+                    ))
+                case .failure(let error):
+                    current.failures.append(
+                        CleanupFailure(id: worktree.id, path: worktree.path, message: error.localizedDescription)
+                    )
+                }
+                refreshVolume()
+                run = current
+            }
+        }
+
+        await reconcileRemovedPaths(removedPaths)
+        refreshVolume()
+        current.currentPath = nil
+        current.freeBytesAfter = volume?.availableBytes
+        current.phase = .finished
+        run = current
+        if owesScan { startScan() }
+    }
+
+    /// Runs the delete off the main thread and copies its progress into `run` ten times a second.
+    private func execute(_ plan: InteractiveCleanupPlan, updating current: inout CleanupRun) async -> ReclaimResult {
+        let service = cleanup
+        let progress = CleanupProgress()
+        let worker = Task.detached(priority: .userInitiated) {
+            service.execute(plan, progress: progress, cancelled: { Task.isCancelled })
+        }
+        cleanupWorker = worker
+        var published = Set<Artifact.ID>()
+        var tick = 0
+        while !(await Self.finished(worker, within: .milliseconds(100))) {
+            let state = progress.state
+            current.removedBytes = state.removedBytes
+            current.currentPath = state.currentPath
+            current.removedCount = state.removedIDs.count
+            let newlyRemoved = state.removedIDs.subtracting(published)
+            if !newlyRemoved.isEmpty {
+                published.formUnion(newlyRemoved)
+                removeFromSnapshot(newlyRemoved)
+            }
+            tick += 1
+            if tick % 5 == 0 { refreshVolume() }
+            run = current
+        }
+        return await worker.value
+    }
+
+    /// True when the task ended before the time ran out.
+    private static func finished<T: Sendable>(_ task: Task<T, Never>, within duration: Duration) async -> Bool {
+        await withTaskGroup(of: Bool.self) { group in
+            group.addTask { _ = await task.value; return true }
+            group.addTask { try? await Task.sleep(for: duration); return false }
+            let first = await group.next() ?? true
+            group.cancelAll()
+            return first
+        }
+    }
+
+    /// Stops the cleanup at the next file. Folders that are already gone stay gone.
+    func stopCleanup() {
+        cleanupWorker?.cancel()
+    }
+
+    func dismissRun() {
+        guard run?.phase == .finished else { return }
+        run = nil
+    }
+
+    /// Opens the confirmation again for the folders the last cleanup could not delete.
+    func retryFailures() {
+        guard let finished = run, finished.phase == .finished else { return }
+        let ids = Set(finished.failures.map(\.id))
+        let artifacts = snapshot.artifacts.filter { ids.contains($0.id) }
+        let failedWorktrees = worktrees.filter { ids.contains($0.id) }
+        run = nil
+        requestCleanup(artifacts, worktrees: failedWorktrees)
+    }
+
+    private func removeFromSnapshot(_ ids: Set<Artifact.ID>) {
+        guard !ids.isEmpty else { return }
+        snapshot = snapshot.removingArtifacts(withIDs: ids)
+        selectedArtifactIDs.subtract(ids)
+    }
+
+    /// The remover's messages can start with the folder path, which the row already shows.
+    private static func plainReason(_ message: String, path: String) -> String {
+        var text = message
+        if text.hasPrefix(path + ": ") { text.removeFirst(path.count + 2) }
+        return text
+    }
+
+    /// Stops a running scan and waits for index writes, so a delete never runs beside them.
+    private func pauseInventoryWork() async {
+        if isScanning {
+            owesScan = true
+            cancelScan()
+        }
         await scanTask?.value
         if isUpdatingInventory {
             await withCheckedContinuation { inventoryWaiters.append($0) }
         }
-        guard !Task.isCancelled else { return }
-        let service = cleanup
-        let worker = Task.detached(priority: .utility) {
-            service.execute(plan, cancelled: { Task.isCancelled })
-        }
-        let result = await withTaskCancellationHandler {
-            await worker.value
-        } onCancel: { worker.cancel() }
-        if !result.reclaimedIDs.isEmpty {
-            snapshot = snapshot.removingArtifacts(withIDs: result.reclaimedIDs)
-            selectedArtifactIDs.subtract(result.reclaimedIDs)
-            await reconcileRemovedPaths(plan.artifacts.filter { result.reclaimedIDs.contains($0.id) }.map(\.path))
-            refreshVolume()
-            noticeMessage = "Deleted \(result.reclaimedIDs.count) folder\(result.reclaimedIDs.count == 1 ? "" : "s") (\(ByteText.compact(result.reclaimedBytes)))."
-            if result.keptRepositories > 0 {
-                noticeMessage! += result.keptRepositories == 1
-                    ? " Kept 1 Git repository found inside."
-                    : " Kept \(result.keptRepositories) Git repositories found inside."
-            }
-        }
-
-        if !result.failures.isEmpty {
-            let details = result.failures.values.prefix(2).joined(separator: " ")
-            errorMessage = "\(result.failures.count) folder\(result.failures.count == 1 ? "" : "s") could not be deleted. \(details)"
-        }
     }
+
+    // MARK: - Worktrees
+
+    /// Folders to look in for Git worktrees: the scan locations, every repository the scan
+    /// found build output in, and the folders coding agents create their worktrees in.
+    private var worktreeSeeds: [URL] {
+        var seeds = scanRoots
+        seeds += Set(snapshot.artifacts.compactMap(\.repositoryRootPath))
+            .map { URL(fileURLWithPath: $0, isDirectory: true) }
+        for folder in [".t3/worktrees", ".claude-worktrees", ".codex/worktrees", ".cursor/worktrees"] {
+            seeds.append(homeDirectory.appendingPathComponent(folder, isDirectory: true))
+        }
+        return seeds
+    }
+
+    func refreshWorktrees() async {
+        guard !isInspectingWorktrees, !isDeleting else { return }
+        isInspectingWorktrees = true
+        defer { isInspectingWorktrees = false }
+        let found = await worktreeInspector.worktrees(seeds: worktreeSeeds)
+        guard !isDeleting else { return }
+        worktrees = found.sorted { $0.allocatedBytes > $1.allocatedBytes }
+        selectedWorktreeIDs.formIntersection(Set(worktrees.filter(\.isRemovable).map(\.id)))
+    }
+
+    // MARK: - Trash and files
 
     func refreshTrash() async {
         guard !isLoadingTrash, !isManagingFiles else { return }
@@ -330,31 +634,32 @@ final class AppModel: ObservableObject {
 
     func trashFiles(_ items: [ContentItem]) async -> Set<String> {
         guard !items.isEmpty else { return [] }
-        guard !isBusy else {
-            errorMessage = "Another file operation is in progress."
+        guard !isCleanupBlocked else {
+            errorMessage = "Wait for the current cleanup to finish."
             return []
         }
         isManagingFiles = true
-        defer { isManagingFiles = false }
         errorMessage = nil
         noticeMessage = nil
+        await pauseInventoryWork()
         let result = await fileOperations.moveToTrash(items, allowedRoots: scanRoots)
-        if !result.succeeded.isEmpty { await reconcileRemovedPaths(result.succeeded.map(\.path)) }
         if !result.succeeded.isEmpty {
-            noticeMessage = "Moved \(result.succeeded.count) items to Trash. Empty Trash to recover space."
+            await reconcileRemovedPaths(result.succeeded.map(\.path))
+            let count = result.succeeded.count
+            noticeMessage = "Moved \(count) \(count == 1 ? "item" : "items") to Trash. Empty Trash to get the space back."
         }
         reportFileFailures(result)
-        let removed = Set(result.succeeded.map(\.path))
-        trashSnapshot.items.removeAll { removed.contains($0.path) }
         trashSnapshot = await fileOperations.measureTrash()
         refreshVolume()
+        isManagingFiles = false
+        if owesScan { startScan() }
         return Set(result.succeeded.map(\.path))
     }
 
     func deleteTrashItems(_ items: [ContentItem]) async -> Set<String> {
         guard !items.isEmpty else { return [] }
-        guard !isBusy else {
-            errorMessage = "Another file operation is in progress."
+        guard !isCleanupBlocked else {
+            errorMessage = "Wait for the current cleanup to finish."
             return []
         }
         isManagingFiles = true
@@ -362,16 +667,19 @@ final class AppModel: ObservableObject {
         errorMessage = nil
         noticeMessage = nil
         let result = await fileOperations.deleteFromTrash(items, roots: trashSnapshot.roots)
-        if !result.succeeded.isEmpty { noticeMessage = "Permanently deleted \(result.succeeded.count) items from Trash." }
+        if !result.succeeded.isEmpty {
+            let count = result.succeeded.count
+            noticeMessage = "Deleted \(count) \(count == 1 ? "item" : "items") from Trash."
+        }
         reportFileFailures(result)
         let removed = Set(result.succeeded.map(\.path))
         trashSnapshot.items.removeAll { removed.contains($0.path) }
         trashSnapshot = await fileOperations.measureTrash()
         refreshVolume()
-        return Set(result.succeeded.map(\.path))
+        return removed
     }
 
-    /// Reconcile successful operations by path, never by rerunning discovery.
+    /// Updates the saved results for paths that are gone, without scanning again.
     private func reconcileRemovedPaths(_ paths: [String]) async {
         guard !paths.isEmpty else { return }
         removedContentPaths.formUnion(paths)
@@ -389,10 +697,14 @@ final class AppModel: ObservableObject {
                 snapshot.content = inventory ?? previousContent
                 snapshot.content.errorsSkipped = coverageErrors
                 contentRevision += 1
-            } catch { errorMessage = "Items removed, but the saved file index could not be updated." }
+            } catch {
+                // The removed paths stay recorded in the snapshot. They are applied to the
+                // saved file list the next time Large Files opens.
+            }
         }
-        do { try snapshotStore.save(snapshot) }
-        catch { errorMessage = "Items removed, but the updated inventory could not be saved." }
+        // A failed save costs nothing: the list on screen is right, and the next launch
+        // drops the folders that no longer exist.
+        try? snapshotStore.save(snapshot)
     }
 
     func upgradeClassification() async {
@@ -417,8 +729,9 @@ final class AppModel: ObservableObject {
         } catch { errorMessage = "Couldn’t update saved file classifications." }
     }
 
-    /// Catch CLI/MCP removals when returning to the app, plus the currently visible file page.
-    /// Only ENOENT is disappearance; permission failures never erase inventory entries.
+    /// Notices folders that the CLI, an agent or Finder removed while the app was in the
+    /// background, plus the files on the visible page. Only "no such file" counts as gone.
+    /// A permission failure never removes an entry.
     func reconcileKnownRemovals(visiblePaths: [String] = []) async {
         guard !isBusy, !isReviewingDeletion else { return }
         isUpdatingInventory = true
@@ -446,18 +759,20 @@ final class AppModel: ObservableObject {
     }
 
     private func reportFileFailures(_ result: FileOperationResult) {
-        if !result.failures.isEmpty {
-            errorMessage = "\(result.failures.count) items couldn’t be changed. " + result.failures.values.prefix(2).joined(separator: " ")
-        }
+        guard !result.failures.isEmpty else { return }
+        let count = result.failures.count
+        errorMessage = "\(count) \(count == 1 ? "item" : "items") couldn’t be changed. "
+            + result.failures.values.prefix(2).joined(separator: " ")
     }
 
     private static func removeManagedIndex(_ path: String) {
-        let directory = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
-            .appendingPathComponent("DiskSift/Indexes").standardizedFileURL
+        let directory = AppPaths.indexes.standardizedFileURL
         let url = URL(fileURLWithPath: path).standardizedFileURL
         guard url.deletingLastPathComponent() == directory, url.pathExtension == "sqlite" else { return }
         try? FileManager.default.removeItem(at: url)
     }
+
+    // MARK: - Scan locations
 
     func addScanRoot(_ url: URL) {
         let updated = ArtifactScanner.normalizedRoots(scanRoots + [url])
@@ -469,6 +784,12 @@ final class AppModel: ObservableObject {
         scanRoots.removeAll { $0.standardizedFileURL == url.standardizedFileURL }
         persistRoots()
     }
+
+    private func persistRoots() {
+        defaults.set(scanRoots.map(\.path), forKey: Self.rootsDefaultsKey)
+    }
+
+    // MARK: - Scan progress
 
     fileprivate func receiveScanProgress(_ progress: ScanProgress, generation: UUID) {
         guard generation == scanGeneration, isScanning, scanTask?.isCancelled != true else { return }
@@ -484,6 +805,7 @@ final class AppModel: ObservableObject {
               isScanning,
               scanTask?.isCancelled != true,
               !isReviewingDeletion,
+              !isDeleting,
               !artifacts.isEmpty else { return }
         if snapshot.artifacts.isEmpty {
             snapshot.artifacts = artifacts
@@ -502,10 +824,6 @@ final class AppModel: ObservableObject {
                 snapshot.categories = catByID.values.sorted { $0.allocatedBytes > $1.allocatedBytes }
             }
         }
-    }
-
-    private func persistRoots() {
-        defaults.set(scanRoots.map(\.path), forKey: Self.rootsDefaultsKey)
     }
 }
 

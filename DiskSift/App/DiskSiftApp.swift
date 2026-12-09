@@ -17,17 +17,23 @@ struct DiskSiftApp: App {
         .defaultSize(width: 1040, height: 720)
         .commands {
             SetupCommands(model: model)
+            SectionCommands(model: model)
             CommandGroup(replacing: .newItem) {}
             CommandGroup(after: .sidebar) {
                 Divider()
                 Toggle("Show Menu Bar Icon", isOn: $showsMenuBarExtra)
-                Button(model.isScanning ? "Cancel Scan" : "Scan Now") {
+                Button(model.isScanning ? "Stop Scan" : "Scan Again") {
                     model.isScanning ? model.cancelScan() : model.startScan()
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
+                .disabled(!model.isScanning && model.isCleanupBlocked)
             }
         }
 
+        Settings {
+            SettingsView()
+                .environmentObject(model)
+        }
     }
 }
 
@@ -39,7 +45,25 @@ private struct SetupCommands: Commands {
             Button("Run Setup Wizard…") {
                 MainWindow.show(using: openWindow)
                 model.showSetup()
-            }.disabled(model.isReviewingDeletion || model.isManagingFiles || !model.reclaimingArtifactIDs.isEmpty)
+            }.disabled(model.isReviewingDeletion || model.isCleanupBlocked)
+        }
+    }
+}
+
+/// View menu entries that open each section of the main window: ⌘1, ⌘2 and ⌘3.
+private struct SectionCommands: Commands {
+    @ObservedObject var model: AppModel
+    @Environment(\.openWindow) private var openWindow
+    var body: some Commands {
+        CommandGroup(before: .sidebar) {
+            ForEach(Array(AppDestination.allCases.enumerated()), id: \.element) { index, item in
+                Button(item.title) {
+                    MainWindow.show(using: openWindow)
+                    model.destination = item
+                }
+                .keyboardShortcut(KeyEquivalent(Character("\(index + 1)")), modifiers: .command)
+            }
+            Divider()
         }
     }
 }

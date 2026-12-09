@@ -4,17 +4,7 @@ struct SnapshotStore: Sendable {
     let fileURL: URL
 
     init(fileURL: URL? = nil) {
-        if let fileURL {
-            self.fileURL = fileURL
-        } else {
-            let support = FileManager.default.urls(
-                for: .applicationSupportDirectory,
-                in: .userDomainMask
-            ).first ?? FileManager.default.temporaryDirectory
-            self.fileURL = support
-                .appendingPathComponent("DiskSift", isDirectory: true)
-                .appendingPathComponent("snapshot.json", isDirectory: false)
-        }
+        self.fileURL = fileURL ?? AppPaths.snapshot
     }
 
     func load() throws -> DiskSnapshot? {

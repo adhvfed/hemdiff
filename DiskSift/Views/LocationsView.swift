@@ -12,23 +12,15 @@ struct LocationsView: View {
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
-            HStack {
-                VStack(alignment: .leading, spacing: 4) {
-                    Text("Scan Locations").font(.system(size: 30, weight: .bold, design: .rounded)).tracking(-0.6)
-                    Text("Folders to measure and check for build output.").font(.callout).foregroundStyle(.secondary)
-                }
-                Spacer()
+        VStack(alignment: .leading, spacing: 14) {
+            HStack(alignment: .top) {
+                Text("Hemdiff finds projects, Git worktrees and Xcode builds on its own. Add a folder here to also look for large files in it.")
+                    .font(.callout).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
                 Button { findsProjects = true } label: { Label("Find Projects", systemImage: "sparkle.magnifyingglass") }
                 Button { chooseFolder() } label: { Label("Add Folder…", systemImage: "plus") }
                     .buttonStyle(HemdiffButtonStyle(emphasis: .primary))
             }
-            HStack(spacing: 12) {
-                Image(systemName: "sparkles").foregroundStyle(DiskSiftTheme.node)
-                Text("Indexed projects, Git worktrees and Xcode builds are also checked.")
-                    .font(.callout).foregroundStyle(.secondary)
-            }.padding(14).frame(maxWidth: .infinity, alignment: .leading)
-                .background(DiskSiftTheme.node.opacity(0.06), in: RoundedRectangle(cornerRadius: 10))
             HStack {
                 ReviewSearchField(placeholder: "Filter locations", text: $search)
                 Text("\(model.scanRoots.count) folders").font(.callout).foregroundStyle(.secondary).fixedSize()
@@ -37,10 +29,8 @@ struct LocationsView: View {
                 LazyVStack(spacing: 0) {
                     ForEach(roots, id: \.path) { root in
                         HStack(spacing: 14) {
-                            Image(systemName: "folder.fill").font(.title3).foregroundStyle(DiskSiftTheme.node)
-                                .frame(width: 38, height: 38)
-                                .background(DiskSiftTheme.node.opacity(0.08), in: RoundedRectangle(cornerRadius: 10))
-                            VStack(alignment: .leading, spacing: 4) {
+                            Image(systemName: "folder.fill").foregroundStyle(DiskSiftTheme.accent).frame(width: 22)
+                            VStack(alignment: .leading, spacing: 2) {
                                 Text(root.lastPathComponent.isEmpty ? root.path : root.lastPathComponent).font(.callout.weight(.semibold))
                                 Text(root.path.abbreviatingHome).font(.caption).foregroundStyle(.secondary)
                                     .lineLimit(1).truncationMode(.middle)
@@ -51,16 +41,17 @@ struct LocationsView: View {
                             Button { model.removeScanRoot(root) } label: { Image(systemName: "minus") }
                                 .help("Stop scanning this folder; files are kept")
                                 .accessibilityLabel("Remove \(root.lastPathComponent) from scan locations")
-                        }.padding(14)
-                        Divider().padding(.leading, 66)
+                        }.padding(.horizontal, 14).padding(.vertical, 8)
+                        Divider().padding(.leading, 50)
                     }
                     if roots.isEmpty {
                         ReviewEmptyState(title: search.isEmpty ? "Add your folders" : "No matching locations",
-                                         detail: search.isEmpty ? "Find projects automatically or add any folder, including Downloads." : "Try another folder name.", icon: "folder")
+                                         detail: search.isEmpty ? "Find projects automatically or add any folder, including Downloads." : "Try another folder name.", icon: "folder", fillsSpace: false)
                     }
-                }.background(.background.secondary, in: RoundedRectangle(cornerRadius: 14))
+                }.background(DiskSiftTheme.card, in: RoundedRectangle(cornerRadius: 10))
             }
-        }.padding(24)
+        }.padding(20)
+        .buttonStyle(HemdiffButtonStyle())
         .safeAreaInset(edge: .bottom, spacing: 0) {
             HStack(spacing: 24) {
                 if model.snapshot.finishedAt != .distantPast {
@@ -69,14 +60,13 @@ struct LocationsView: View {
                     if model.snapshot.errorsSkipped > 0 { diagnostic("Skipped", value: model.snapshot.errorsSkipped.formatted()) }
                 }
                 Spacer()
-                Button(model.isScanning ? "Cancel Scan" : "Scan Now") {
+                Button(model.isScanning ? "Stop Scan" : "Scan Again") {
                     model.isScanning ? model.cancelScan() : model.startScan()
-                }.buttonStyle(HemdiffButtonStyle(emphasis: .primary))
-                    .disabled(model.isBusy && !model.isScanning)
-            }.padding(.horizontal, 28).padding(.vertical, 16).background(.bar)
+                }.buttonStyle(HemdiffButtonStyle())
+                    .disabled(!model.isScanning && model.isCleanupBlocked)
+            }.padding(.horizontal, 20).padding(.vertical, 12).background(.bar)
                 .overlay(alignment: .top) { Divider() }
         }
-        .navigationTitle("Scan Locations")
         .sheet(isPresented: $findsProjects) { FindProjectsView().environmentObject(model) }
     }
 

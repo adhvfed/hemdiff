@@ -23,6 +23,8 @@ final class ScanCancelFlag: @unchecked Sendable {
 
 struct ArtifactScanner: Sendable {
     var locator = ProjectLocator()
+    /// Where a scan writes its file index.
+    var indexDirectory = AppPaths.indexes
 
     private final class EarlyMeasurementCache: @unchecked Sendable {
         private let lock = NSLock()
@@ -51,10 +53,12 @@ struct ArtifactScanner: Sendable {
         let cancelFlag = ScanCancelFlag()
         if Task.isCancelled { cancelFlag.cancel() }
         let locator = self.locator
+        let indexDirectory = self.indexDirectory
 
         let work = Task.detached(priority: .utility) {
             try Self.performScan(
                 locator: locator,
+                indexDirectory: indexDirectory,
                 configuration: configuration,
                 cancelFlag: cancelFlag,
                 progress: progress,
@@ -72,6 +76,7 @@ struct ArtifactScanner: Sendable {
 
     private static func performScan(
         locator: ProjectLocator,
+        indexDirectory: URL,
         configuration: ScanConfiguration,
         cancelFlag: ScanCancelFlag,
         progress: @escaping @Sendable (ScanProgress) -> Void,
@@ -80,9 +85,12 @@ struct ArtifactScanner: Sendable {
         let startedAt = Date()
         let reporter = ScanProgressReporter(progress)
         let isCancelled: @Sendable () -> Bool = { cancelFlag.isCancelled || Task.isCancelled }
-        let index = try ContentIndex.temporary()
+        // The index is the first thing a scan writes. With a full disk it cannot be
+        // created, and that is exactly when the scan is needed, so the scan continues
+        // without one: build output is still found, and Files shows the largest files only.
+        let index = try? ContentIndex.temporary(in: indexDirectory)
         var published = false
-        defer { if !published { index.discard() } }
+        defer { if !published { index?.discard() } }
 
         let earlyCache = EarlyMeasurementCache()
         let earlyGroup = DispatchGroup()
@@ -129,10 +137,11 @@ struct ArtifactScanner: Sendable {
         if let onArtifactsUpdated, !result.artifacts.isEmpty, !isCancelled() {
             onArtifactsUpdated(result.artifacts, result.categories)
         }
-        try index.finish()
         if isCancelled() { throw CancellationError() }
-        result.content.indexPath = index.path
-        published = true
+        if let index, !discovery.contentIndexFailed, (try? index.finish()) != nil {
+            result.content.indexPath = index.path
+            published = true
+        }
         return result
     }
 
@@ -435,7 +444,7 @@ struct ArtifactScanner: Sendable {
                         repositoryCommonPath: repository?.commonDirectory.path,
                         allocatedBytes: measured.bytes,
                         createdAt: candidate.createdAt,
-                        modifiedAt: candidate.modifiedAt,
+                        modifiedAt: [candidate.modifiedAt, measured.newestModification].compactMap { $0 }.max(),
                         worktreeName: worktreeName,
                         fileIdentity: candidate.fileIdentity
                     )

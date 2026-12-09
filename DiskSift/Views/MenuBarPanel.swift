@@ -1,81 +1,75 @@
 import AppKit
 import SwiftUI
 
+/// The panel under the menu bar icon: free space, one button to clean everything,
+/// and the five largest cards of the Clean Up list.
 struct MenuBarPanel: View {
     var openMainWindow: (() -> Void)?
     @Environment(\.openWindow) private var openWindow
     @EnvironmentObject private var model: AppModel
-    private struct ProjectOutput {
-        let path: String
-        let artifacts: [Artifact]
-        let bytes: Int64
-    }
 
-    private var largestProjects: [ProjectOutput] {
-        let grouped = Dictionary(grouping: model.snapshot.artifacts, by: { $0.repositoryCommonPath ?? $0.projectPath })
-        var projects: [ProjectOutput] = []
-        for (key, artifacts) in grouped {
-            let bytes = artifacts.reduce(Int64(0)) { $0 + $1.allocatedBytes }
-            let path = GitRepository.preferredRootPath(artifacts.compactMap(\.repositoryRootPath))
-                ?? artifacts.map(\.projectPath).sorted().first
-                ?? key
-            projects.append(ProjectOutput(path: path, artifacts: artifacts, bytes: bytes))
-        }
-        projects.sort { $0.bytes == $1.bytes ? $0.path < $1.path : $0.bytes > $1.bytes }
-        return Array(projects.prefix(5))
+    private var largestGroups: [CleanupGroup] {
+        Array(CleanupList.groups(
+            artifacts: model.snapshot.artifacts,
+            worktrees: model.worktrees.filter(\.isRemovable),
+            category: nil,
+            search: ""
+        ).prefix(5))
     }
 
     var body: some View {
-        VStack(alignment: .leading, spacing: 18) {
+        VStack(alignment: .leading, spacing: 14) {
             header
-            if let pending = model.pendingQuickCleanup, model.isMenuBarCleanupReview {
-                BuildCleanupReview(artifacts: pending)
-            } else {
-                summary
+            if let run = model.run {
                 Divider()
-                metric("Build output", bytes: model.snapshot.artifactBytes,
-                       icon: "shippingbox", color: DiskSiftTheme.node)
-                metric("Trash estimate", bytes: model.trashSnapshot.bytes, icon: "trash",
-                       color: DiskSiftTheme.rust, available: model.trashSnapshot.hasEstimate)
-                if !model.trashSnapshot.unavailableRoots.isEmpty {
-                    Text("Trash access is restricted").font(.caption).foregroundStyle(.orange)
-                }
+                CleanupRunStatus(run: run)
+            } else if let review = model.review, model.isMenuBarCleanupReview {
+                Divider()
+                CleanupConfirmation(review: review)
+            } else {
                 cleanupActions
             }
-            if !model.reclaimingArtifactIDs.isEmpty {
-                Label("Deleting build output…", systemImage: "shippingbox")
-                    .font(.callout).foregroundStyle(.secondary)
-            }
-            ModelMessages()
+            MessageToasts().padding(.horizontal, -16)
             Divider()
             HStack {
                 Button("Open Hemdiff") { showMainWindow() }.keyboardShortcut(.defaultAction)
                 Spacer()
-                Button(model.isScanning ? "Cancel Scan" : "Scan Now") {
+                if let progress = model.scanProgress {
+                    Text(progress.summary).font(.caption).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
+                }
+                Button(model.isScanning ? "Stop Scan" : "Scan Again") {
                     model.isScanning ? model.cancelScan() : model.startScan()
                 }
-                .disabled(!model.isScanning && (model.isBusy || model.isShowingSetup || model.isReviewingDeletion))
+                .disabled(!model.isScanning && (model.isCleanupBlocked || model.isShowingSetup || model.isReviewingDeletion))
             }
-        }.padding(20).frame(width: 350).buttonStyle(HemdiffButtonStyle())
+        }
+        .padding(18).frame(width: 360).buttonStyle(HemdiffButtonStyle())
+        .tint(DiskSiftTheme.accent)
+        .onAppear { model.scanIfOutdated() }
     }
 
     private var header: some View {
-        HStack {
-            Image("BrandMark").resizable().scaledToFit().frame(width: 26, height: 26)
-            Text("Hemdiff").font(.headline)
-            Spacer()
-            if model.isBusy { ProgressView().controlSize(.small) }
-        }
-    }
-
-    @ViewBuilder
-    private var summary: some View {
-        if let volume = model.volume {
-            VStack(alignment: .leading, spacing: 5) {
-                Text(ByteText.compact(volume.availableBytes))
-                    .font(.system(size: 32, weight: .semibold, design: .rounded)).monospacedDigit()
-                Text("available · \(Int((volume.usedFraction * 100).rounded()))% used")
-                    .font(.caption).foregroundStyle(.secondary)
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(spacing: 8) {
+                Image("BrandMark").resizable().scaledToFit().frame(width: 20, height: 20)
+                Text("Hemdiff").font(.system(size: 13, weight: .semibold, design: .rounded))
+                Spacer()
+                if model.isBusy { ProgressView().controlSize(.small) }
+            }
+            if let volume = model.volume {
+                HStack(alignment: .lastTextBaseline, spacing: 6) {
+                    Text(ByteText.compact(volume.availableBytes))
+                        .font(.system(size: 30, weight: .bold, design: .rounded)).tracking(-0.6)
+                        .monospacedDigit().contentTransition(.numericText())
+                        .foregroundStyle(DiskSiftTheme.color(for: model.pressure))
+                    Text("free").font(.system(size: 15, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
+                    Spacer()
+                    Text("of \(ByteText.compact(volume.totalBytes))").font(.caption).foregroundStyle(.secondary)
+                }
+                .animation(.snappy, value: volume.availableBytes)
+                DiskBar(volume: volume, segments: CleanupCategory.allCases.map {
+                    DiskBar.Segment(id: $0.rawValue, bytes: model.freeableBytes($0), color: DiskSiftTheme.color(for: $0))
+                })
             }
         }
     }
@@ -83,62 +77,54 @@ struct MenuBarPanel: View {
     @ViewBuilder
     private var cleanupActions: some View {
         if model.isShowingSetup {
-            Text("Finish setup in Hemdiff to start scanning.").font(.caption).foregroundStyle(.secondary)
+            Text("Finish the setup in Hemdiff to start scanning.").font(.caption).foregroundStyle(.secondary)
+        } else if model.freeableBytes == 0 {
+            Text(model.isScanning ? "Looking for things you can delete…" : "Nothing to clean up right now.")
+                .font(.callout).foregroundStyle(.secondary)
         } else {
             Button {
                 model.requestQuickCleanup(navigateToCleanup: false)
             } label: {
-                Label("Clean Build Output…", systemImage: "shippingbox")
-                    .frame(maxWidth: .infinity)
+                Text("Free \(ByteText.compact(model.freeableBytes))…").frame(maxWidth: .infinity)
             }
-            .buttonStyle(HemdiffButtonStyle(emphasis: .primary)).tint(DiskSiftTheme.node)
-            .disabled(model.snapshot.artifacts.isEmpty || model.isCleanupBlocked || model.isReviewingDeletion)
-            if !largestProjects.isEmpty {
-                VStack(alignment: .leading, spacing: 10) {
-                    Text("Largest projects").font(.caption.weight(.semibold)).foregroundStyle(.secondary)
-                    ForEach(largestProjects, id: \.path) { project in
-                        projectRow(project)
-                    }
+            .buttonStyle(HemdiffButtonStyle(emphasis: .primary))
+            .disabled(model.isCleanupBlocked || model.isReviewingDeletion)
+            .help("Review everything that can be deleted, then delete it")
+
+            VStack(alignment: .leading, spacing: 2) {
+                ForEach(largestGroups) { group in
+                    groupRow(group)
                 }
             }
         }
     }
 
-    private func projectRow(_ project: ProjectOutput) -> some View {
+    private func groupRow(_ group: CleanupGroup) -> some View {
         HStack(spacing: 10) {
-            VStack(alignment: .leading, spacing: 3) {
-                Text(URL(fileURLWithPath: project.path).lastPathComponent)
-                    .font(.system(size: 12, weight: .medium))
+            VStack(alignment: .leading, spacing: 1) {
+                Text(group.title).font(.system(size: 12.5, weight: .medium)).lineLimit(1).truncationMode(.middle)
+                Text(group.detail).font(.system(size: 10.5)).foregroundStyle(.secondary)
                     .lineLimit(1).truncationMode(.middle)
-                Text(project.path.abbreviatingHome)
-                    .font(.system(size: 10)).foregroundStyle(.secondary)
-                    .lineLimit(1).truncationMode(.middle)
-            }.frame(maxWidth: .infinity, alignment: .leading)
-                .help(project.path.abbreviatingHome)
-            Text(ByteText.compact(project.bytes))
-                .font(.system(size: 12, weight: .semibold)).monospacedDigit().fixedSize()
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .help(group.detail)
+            Text(ByteText.compact(group.bytes))
+                .font(.system(size: 12.5, weight: .medium)).monospacedDigit().fixedSize()
             Button {
-                model.requestCleanup(project.artifacts, navigateToCleanup: false)
+                model.requestCleanup(group.artifacts, worktrees: group.worktrees, navigateToCleanup: false)
             } label: {
-                Image(systemName: "trash")
-                    .frame(width: 28, height: 30).contentShape(Rectangle())
-            }.buttonStyle(.borderless).foregroundStyle(DiskSiftTheme.node)
-                .help("Clean build output for \(project.path.abbreviatingHome)…")
-                .accessibilityLabel("Clean build output for \(project.path.abbreviatingHome)")
-                .disabled(model.isCleanupBlocked || model.isReviewingDeletion)
+                Image(systemName: "trash").frame(width: 26, height: 26).contentShape(Rectangle())
+            }
+            .buttonStyle(.plain).foregroundStyle(.secondary)
+            .help("Review and delete what \(group.title) can do without…")
+            .accessibilityLabel("Clean up \(group.title)")
+            .disabled(model.isCleanupBlocked || model.isReviewingDeletion)
         }
+        .padding(.vertical, 3)
     }
 
     private func showMainWindow() {
         if let openMainWindow { openMainWindow() }
         else { MainWindow.show(using: openWindow) }
-    }
-
-    private func metric(_ name: String, bytes: Int64, icon: String, color: Color, available: Bool = true) -> some View {
-        HStack {
-            Label(name, systemImage: icon).foregroundStyle(color)
-            Spacer()
-            Text(available ? ByteText.string(bytes) : "—").fontWeight(.semibold).monospacedDigit()
-        }.font(.callout)
     }
 }

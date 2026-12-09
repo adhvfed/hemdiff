@@ -10,6 +10,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
     private let autosaveName: String
     private let popover = NSPopover()
     private var defaultsObservation: AnyCancellable?
+    private var volumeObservation: AnyCancellable?
     private var openMainWindow: (() -> Void)?
     private weak var model: AppModel?
 
@@ -31,6 +32,9 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
         popover.delegate = self
         updateVisibility()
         diagnose("install")
+        volumeObservation = model.$volume
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.updateFreeSpaceText() }
         if defaultsObservation == nil {
             defaultsObservation = NotificationCenter.default.publisher(for: UserDefaults.didChangeNotification)
                 .receive(on: RunLoop.main)
@@ -52,13 +56,13 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
             if defaults.object(forKey: positionKey) == nil {
                 defaults.set(0, forKey: positionKey)
             }
-            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.squareLength)
+            let item = NSStatusBar.system.statusItem(withLength: NSStatusItem.variableLength)
             item.autosaveName = autosaveName
             if let button = item.button {
                 button.image = MenuBarIcon.image
-                button.imagePosition = .imageOnly
+                button.imagePosition = .imageLeading
                 button.imageScaling = .scaleProportionallyDown
-                button.toolTip = "Hemdiff — scan and clean build output"
+                button.toolTip = "Hemdiff: free up disk space"
                 button.setAccessibilityLabel("Hemdiff")
                 button.target = self
                 button.action = #selector(togglePanel)
@@ -67,7 +71,34 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
         }
         // Explicit preference wins over any stale native visibility restoration.
         if statusItem?.isVisible != true { statusItem?.isVisible = true }
+        updateFreeSpaceText()
         DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in self?.diagnose("visible") }
+    }
+
+    /// Shows the free space next to the icon, in whole gigabytes. The setting decides when.
+    /// The text turns red when the disk is almost full.
+    private func updateFreeSpaceText() {
+        guard let button = statusItem?.button else { return }
+        let volume = model?.volume
+        let pressure = volume.map(DiskPressure.init) ?? .fine
+        let shows: Bool = switch MenuBarFreeSpace.current(in: defaults) {
+        case .never: false
+        case .whenLow: pressure != .fine
+        case .always: true
+        }
+        guard shows, let volume else {
+            if !button.title.isEmpty { button.title = "" }
+            return
+        }
+        let gigabytes = Int((Double(volume.availableBytes) / 1_000_000_000).rounded(.down))
+        let text = " \(gigabytes) GB"
+        var attributes: [NSAttributedString.Key: Any] = [
+            .font: NSFont.monospacedDigitSystemFont(ofSize: 12, weight: .medium)
+        ]
+        if pressure == .critical { attributes[.foregroundColor] = NSColor.systemRed }
+        let title = NSAttributedString(string: text, attributes: attributes)
+        if button.attributedTitle != title { button.attributedTitle = title }
+        button.toolTip = "Hemdiff: \(ByteText.compact(volume.availableBytes)) free"
     }
 
     private func diagnose(_ phase: String) {
@@ -137,6 +168,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
 
     func applicationWillTerminate(_ notification: Notification) {
         defaultsObservation?.cancel()
+        volumeObservation?.cancel()
         removeStatusItem()
     }
 }
