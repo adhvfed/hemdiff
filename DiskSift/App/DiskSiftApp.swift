@@ -22,6 +22,11 @@ struct DiskSiftApp: App {
             CommandGroup(after: .sidebar) {
                 Divider()
                 Toggle("Show Menu Bar Icon", isOn: $showsMenuBarExtra)
+                Button("Free Space Now") {
+                    Task { await model.freeSpaceNow() }
+                }
+                .keyboardShortcut(.delete, modifiers: [.command, .shift])
+                .disabled(model.immediateCleanup.isEmpty || model.isCleanupBlocked || model.isShowingSetup)
                 Button(model.isScanning ? "Stop Scan" : "Scan Again") {
                     model.isScanning ? model.cancelScan() : model.startScan()
                 }

@@ -158,7 +158,14 @@ struct DiskHeader: View {
                 }
                 .animation(.snappy, value: volume.availableBytes)
                 DiskBar(volume: volume, segments: segments)
-                Text(advice).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                HStack(spacing: 12) {
+                    Text(advice).font(.callout).foregroundStyle(.secondary).lineLimit(1)
+                    Spacer(minLength: 8)
+                    let plan = model.immediateCleanup
+                    if !plan.isEmpty, model.run == nil {
+                        FreeSpaceNowButton(plan: plan, showsCaption: false)
+                    }
+                }
             } else {
                 Text("Checking the disk…").font(.title2).foregroundStyle(.secondary)
             }

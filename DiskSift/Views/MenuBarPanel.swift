@@ -1,7 +1,7 @@
 import AppKit
 import SwiftUI
 
-/// The panel under the menu bar icon: free space, one button to clean everything,
+/// The panel under the menu bar icon: free space, the Free Space Now button,
 /// and the five largest cards of the Clean Up list.
 struct MenuBarPanel: View {
     var openMainWindow: (() -> Void)?
@@ -82,14 +82,19 @@ struct MenuBarPanel: View {
             Text(model.isScanning ? "Looking for things you can delete…" : "Nothing to clean up right now.")
                 .font(.callout).foregroundStyle(.secondary)
         } else {
-            Button {
-                model.requestQuickCleanup(navigateToCleanup: false)
-            } label: {
-                Text("Free \(ByteText.compact(model.freeableBytes))…").frame(maxWidth: .infinity)
+            let plan = model.immediateCleanup
+            if plan.isEmpty {
+                Button {
+                    model.requestQuickCleanup(navigateToCleanup: false)
+                } label: {
+                    Text("Free \(ByteText.compact(model.freeableBytes))…").frame(maxWidth: .infinity)
+                }
+                .buttonStyle(HemdiffButtonStyle(emphasis: .primary))
+                .disabled(model.isCleanupBlocked || model.isReviewingDeletion)
+                .help("Review everything that can be deleted, then delete it")
+            } else {
+                FreeSpaceNowButton(plan: plan)
             }
-            .buttonStyle(HemdiffButtonStyle(emphasis: .primary))
-            .disabled(model.isCleanupBlocked || model.isReviewingDeletion)
-            .help("Review everything that can be deleted, then delete it")
 
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(largestGroups) { group in

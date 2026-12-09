@@ -1,3 +1,4 @@
+import AppKit
 import Combine
 import Darwin
 import Foundation
@@ -71,6 +72,7 @@ final class AppModel: ObservableObject {
     private let snapshotStore: SnapshotStore
     private let cleanup: InteractiveCleanup
     private let worktreeInspector: WorktreeInspector
+    private let openApps: @MainActor () -> Set<String>
     private var isStopRequested = false
     private let homeDirectory: URL
     private let defaults: UserDefaults
@@ -101,6 +103,7 @@ final class AppModel: ObservableObject {
         cleanup: InteractiveCleanup? = nil,
         fileOperations: FileOperations = FileOperations(),
         worktreeInspector: WorktreeInspector = WorktreeInspector(),
+        openApps: @escaping @MainActor () -> Set<String> = AppModel.openAppIdentifiers,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         defaults: UserDefaults = .standard,
         startsAutomatically: Bool = true
@@ -111,6 +114,7 @@ final class AppModel: ObservableObject {
         self.cleanup = cleanup ?? InteractiveCleanup(validator: reclaimer)
         self.fileOperations = fileOperations
         self.worktreeInspector = worktreeInspector
+        self.openApps = openApps
         self.homeDirectory = homeDirectory.standardizedFileURL
         self.defaults = defaults
         snapshot = (try? snapshotStore.load()) ?? .empty
@@ -134,7 +138,13 @@ final class AppModel: ObservableObject {
         refreshVolume()
         volumeTask = Task { [weak self] in
             while !Task.isCancelled {
-                try? await Task.sleep(for: .seconds(20))
+                // A disk that is filling up can run out within seconds, so it is read more often.
+                let seconds: Int = switch self?.pressure ?? .fine {
+                case .fine: 20
+                case .low: 5
+                case .critical: 2
+                }
+                try? await Task.sleep(for: .seconds(seconds))
                 guard !Task.isCancelled else { break }
                 self?.refreshVolume()
             }
@@ -206,6 +216,9 @@ final class AppModel: ObservableObject {
     /// screen and usable while the new scan runs, so nobody waits for it.
     func scanIfOutdated(now: Date = Date()) {
         guard scansAutomatically, !isShowingSetup else { return }
+        // With the disk almost full, the window is opened to delete. A scan would compete
+        // with the delete for the disk, and the saved list is enough to start from.
+        if pressure == .critical, !immediateCleanup.isEmpty { return }
         guard !coversCurrentRoots || !snapshot.isFresh(at: now, maxAge: Self.automaticScanInterval) else {
             // The saved list has no worktrees in it. They are checked again on their own.
             if now.timeIntervalSince(worktreesInspectedAt) > Self.automaticScanInterval {
@@ -416,6 +429,37 @@ final class AppModel: ObservableObject {
         isMenuBarCleanupReview = false
     }
 
+    // MARK: - Free Space Now
+
+    /// What the Free Space Now button deletes at this moment.
+    var immediateCleanup: ImmediateCleanup {
+        ImmediateCleanup(artifacts: snapshot.artifacts, volume: volume, appsRunning: openApps())
+    }
+
+    /// Deletes what `immediateCleanup` lists, starting at once and without a review.
+    /// Returns when the cleanup is done.
+    func freeSpaceNow() async {
+        guard !isCleanupBlocked, !isShowingSetup else { return }
+        let plan = immediateCleanup
+        guard !plan.isEmpty else { return }
+        let expected = plan.expected
+        let queue = plan.queue
+        let service = cleanup
+        await runCleanup(
+            of: queue, shownAsWorking: expected, worktrees: [],
+            expectedCount: expected.count, expectedBytes: plan.expectedBytes
+        ) { progress in
+            service.deleteNow(
+                queue, progress: progress,
+                shouldDelete: { plan.shouldDelete($0, removedBytes: progress.state.removedBytes) },
+                cancelled: { Task.isCancelled })
+        }
+    }
+
+    nonisolated static func openAppIdentifiers() -> Set<String> {
+        Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
+    }
+
     func prepareCleanup(_ artifacts: [Artifact], allowingActiveOutput: Bool = false) async throws -> InteractiveCleanupPlan {
         guard !isManagingFiles, !isDeleting else {
             throw AgentServiceError.refused("Wait for the current cleanup to finish.")
@@ -444,40 +488,66 @@ final class AppModel: ObservableObject {
     }
 
     /// Deletes the confirmed folders and removes the confirmed worktrees.
-    /// `run` is published while this works, so the window shows the space freed so far.
     func delete(_ plan: InteractiveCleanupPlan?, worktrees confirmedWorktrees: [Worktree]) async {
+        let artifacts = plan?.artifacts ?? []
+        let service = cleanup
+        var deleteFolders: (@Sendable (CleanupProgress) -> ReclaimResult)?
+        if let plan {
+            deleteFolders = { progress in
+                service.execute(plan, progress: progress, cancelled: { Task.isCancelled })
+            }
+        }
+        await runCleanup(
+            of: artifacts, shownAsWorking: artifacts, worktrees: confirmedWorktrees,
+            expectedCount: artifacts.count + confirmedWorktrees.count,
+            expectedBytes: artifacts.reduce(0) { $0 + $1.allocatedBytes }
+                + confirmedWorktrees.reduce(0) { $0 + $1.allocatedBytes },
+            deleteFolders: deleteFolders)
+    }
+
+    /// One cleanup from start to result: `deleteFolders` deletes build folders off the main
+    /// thread, then the worktrees are removed. `run` is published while this works, so the
+    /// window shows the space freed so far.
+    ///
+    /// The delete starts at once. A running scan is told to stop and is not waited for,
+    /// because its result is thrown away anyway.
+    private func runCleanup(
+        of artifacts: [Artifact],
+        shownAsWorking working: [Artifact],
+        worktrees confirmedWorktrees: [Worktree],
+        expectedCount: Int,
+        expectedBytes: Int64,
+        deleteFolders: (@Sendable (CleanupProgress) -> ReclaimResult)?
+    ) async {
         guard !isCleanupBlocked else {
             errorMessage = "Wait for the current cleanup to finish."
             return
         }
-        let artifacts = plan?.artifacts ?? []
-        guard !artifacts.isEmpty || !confirmedWorktrees.isEmpty else { return }
-        let artifactIDs = Set(artifacts.map(\.id))
-        reclaimingArtifactIDs.formUnion(artifactIDs)
+        guard deleteFolders != nil || !confirmedWorktrees.isEmpty else { return }
+        let workingIDs = Set(working.map(\.id))
+        reclaimingArtifactIDs.formUnion(workingIDs)
         cancelCleanupReview()
         errorMessage = nil
         noticeMessage = nil
         refreshVolume()
-        var current = CleanupRun(
-            itemCount: artifacts.count + confirmedWorktrees.count,
-            expectedBytes: artifacts.reduce(0) { $0 + $1.allocatedBytes }
-                + confirmedWorktrees.reduce(0) { $0 + $1.allocatedBytes }
-        )
+        var current = CleanupRun(itemCount: expectedCount, expectedBytes: expectedBytes)
         current.freeBytesBefore = volume?.availableBytes
         run = current
         isStopRequested = false
-
-        // A scan that started before the delete would publish folders that are gone.
-        await pauseInventoryWork()
+        if isScanning {
+            owesScan = true
+            cancelScan()
+        }
 
         var removedPaths: [String] = []
-        if let plan {
-            let result = await execute(plan, updating: &current)
+        if let deleteFolders {
+            let result = await execute(deleteFolders, updating: &current)
             let removed = artifacts.filter { result.reclaimedIDs.contains($0.id) }
             removedPaths += removed.map(\.path)
             current.removedCount = removed.count
             current.removedBytes = result.reclaimedBytes
             current.keptRepositories = result.keptRepositories
+            current.keptSpecialFiles = result.keptSpecialFiles
             current.failures = artifacts.compactMap { artifact in
                 result.failures[artifact.id].map {
                     CleanupFailure(id: artifact.id, path: artifact.path, message: Self.plainReason($0, path: artifact.path))
@@ -486,7 +556,7 @@ final class AppModel: ObservableObject {
             current.wasStopped = cleanupWorker?.isCancelled ?? false
             cleanupWorker = nil
             removeFromSnapshot(result.reclaimedIDs)
-            reclaimingArtifactIDs.subtract(artifactIDs)
+            reclaimingArtifactIDs.subtract(workingIDs)
             run = current
         }
 
@@ -520,26 +590,28 @@ final class AppModel: ObservableObject {
             }
         }
 
+        // The file index is written next. A scan or an index update must be over by then.
+        await pauseInventoryWork()
         await reconcileRemovedPaths(removedPaths)
         refreshVolume()
         current.currentPath = nil
         current.freeBytesAfter = volume?.availableBytes
         current.phase = .finished
         run = current
-        if owesScan { startScan() }
+        if owesScan { startScan() } else { scanIfOutdated() }
     }
 
-    /// Runs the delete off the main thread and copies its progress into `run` ten times a second.
-    private func execute(_ plan: InteractiveCleanupPlan, updating current: inout CleanupRun) async -> ReclaimResult {
-        let service = cleanup
+    /// Runs the delete off the main thread and copies its progress into `run` twenty times a second.
+    private func execute(
+        _ deleteFolders: @escaping @Sendable (CleanupProgress) -> ReclaimResult,
+        updating current: inout CleanupRun
+    ) async -> ReclaimResult {
         let progress = CleanupProgress()
-        let worker = Task.detached(priority: .userInitiated) {
-            service.execute(plan, progress: progress, cancelled: { Task.isCancelled })
-        }
+        let worker = Task.detached(priority: .userInitiated) { deleteFolders(progress) }
         cleanupWorker = worker
         var published = Set<Artifact.ID>()
         var tick = 0
-        while !(await Self.finished(worker, within: .milliseconds(100))) {
+        while !(await Self.finished(worker, within: .milliseconds(50))) {
             let state = progress.state
             current.removedBytes = state.removedBytes
             current.currentPath = state.currentPath
@@ -550,7 +622,7 @@ final class AppModel: ObservableObject {
                 removeFromSnapshot(newlyRemoved)
             }
             tick += 1
-            if tick % 5 == 0 { refreshVolume() }
+            if tick % 10 == 0 { refreshVolume() }
             run = current
         }
         return await worker.value
@@ -602,7 +674,8 @@ final class AppModel: ObservableObject {
         return text
     }
 
-    /// Stops a running scan and waits for index writes, so a delete never runs beside them.
+    /// Stops a running scan and waits for index writes, so a file move or an index write
+    /// never runs beside them.
     private func pauseInventoryWork() async {
         if isScanning {
             owesScan = true

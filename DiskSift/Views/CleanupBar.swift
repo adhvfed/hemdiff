@@ -153,6 +153,39 @@ struct CleanupConfirmation: View {
     }
 }
 
+/// The button that deletes unused build output and caches at once, without a review.
+/// The line under it says what goes.
+struct FreeSpaceNowButton: View {
+    let plan: ImmediateCleanup
+    var showsCaption = true
+    @EnvironmentObject private var model: AppModel
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            Button {
+                Task { await model.freeSpaceNow() }
+            } label: {
+                Text("Free \(ByteText.compact(plan.expectedBytes)) Now")
+                    .monospacedDigit()
+                    .frame(maxWidth: showsCaption ? .infinity : nil)
+            }
+            .buttonStyle(HemdiffButtonStyle(emphasis: .primary))
+            .disabled(model.isCleanupBlocked || model.isShowingSetup)
+            .help(caption)
+            if showsCaption {
+                Text(caption).font(.caption).foregroundStyle(.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+    }
+
+    private var caption: String {
+        plan.includesRecent
+            ? "Starts at once and does not ask. Deletes build output and caches, oldest first, until the disk has room again."
+            : "Starts at once and does not ask. Deletes build output and caches that nothing used for a week."
+    }
+}
+
 /// A cleanup as it runs, and its result when it is done.
 struct CleanupRunStatus: View {
     let run: CleanupRun
@@ -171,11 +204,11 @@ struct CleanupRunStatus: View {
                 HStack(alignment: .firstTextBaseline) {
                     Text("Freeing space…").font(.headline)
                     Spacer()
-                    Text("\(ByteText.compact(run.removedBytes)) of \(ByteText.compact(run.expectedBytes)) · \(run.removedCount) of \(run.itemCount)")
+                    Text("\(ByteText.compact(run.removedBytes)) of \(ByteText.compact(run.expectedBytes)) · \(min(run.removedCount, run.itemCount)) of \(run.itemCount)")
                         .font(.callout).monospacedDigit().foregroundStyle(.secondary)
                 }
                 ProgressView(value: run.fraction).tint(DiskSiftTheme.accent)
-                Text(run.currentPath?.abbreviatingHome ?? "Stopping the scan first…")
+                Text(run.currentPath?.abbreviatingHome ?? "Starting…")
                     .font(.caption).foregroundStyle(.secondary).lineLimit(1).truncationMode(.middle)
             }
             Button("Stop") { model.stopCleanup() }
@@ -243,6 +276,11 @@ struct CleanupRunStatus: View {
             parts.append(run.keptRepositories == 1
                 ? "kept 1 Git repository found inside"
                 : "kept \(run.keptRepositories) Git repositories found inside")
+        }
+        if run.keptSpecialFiles > 0 {
+            parts.append(run.keptSpecialFiles == 1
+                ? "left 1 socket or pipe in place"
+                : "left \(run.keptSpecialFiles) sockets or pipes in place")
         }
         return parts.joined(separator: " · ")
     }

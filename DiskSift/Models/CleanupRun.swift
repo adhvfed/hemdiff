@@ -59,6 +59,7 @@ struct CleanupRun: Equatable {
     var currentPath: String?
     var failures: [CleanupFailure] = []
     var keptRepositories = 0
+    var keptSpecialFiles = 0
     var wasStopped = false
     var freeBytesBefore: Int64?
     var freeBytesAfter: Int64?
@@ -111,10 +112,15 @@ enum DiskPressure: Equatable {
         let fraction = volume.totalBytes > 0 ? Double(free) / Double(volume.totalBytes) : 1
         if free < 5_000_000_000 || fraction < 0.03 {
             self = .critical
-        } else if free < 20_000_000_000 || fraction < 0.10 {
+        } else if free < Self.roomyFreeBytes(on: volume) {
             self = .low
         } else {
             self = .fine
         }
+    }
+
+    /// The free space from which the disk counts as fine: 20 GB, or a tenth of a larger disk.
+    static func roomyFreeBytes(on volume: VolumeSnapshot) -> Int64 {
+        max(20_000_000_000, (volume.totalBytes + 9) / 10)
     }
 }

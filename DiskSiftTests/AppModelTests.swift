@@ -263,13 +263,17 @@ final class ModelFixture {
                indexDirectory: URL? = nil,
                fileOperations: FileOperations = FileOperations(),
                worktreeInspector: WorktreeInspector = WorktreeInspector(),
+               volume: VolumeSnapshot? = nil,
+               openApps: Set<String> = [],
                startsAutomatically: Bool = false) -> AppModel {
         var scanner = ArtifactScanner(locator: locator)
         if let indexDirectory { scanner.indexDirectory = indexDirectory }
         return AppModel(scanner: scanner,
+                 volumeMonitor: VolumeMonitor(fixed: volume),
                  snapshotStore: store, cleanup: InteractiveCleanup(quietInterval: 0),
                  fileOperations: fileOperations,
                  worktreeInspector: worktreeInspector,
+                 openApps: { openApps },
                  homeDirectory: url, defaults: defaults, startsAutomatically: startsAutomatically)
     }
 
