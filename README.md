@@ -27,6 +27,20 @@ output path and the project marker next to it is a real file, not a symlink.
 | `.build` (SwiftPM) | `Package.swift` |
 | Xcode `DerivedData` child | The user's DerivedData container |
 
+The app also offers tool caches in your home folder. Each child folder is
+offered on its own, never the cache folder itself, and only when it is at least
+16 MiB.
+
+| Cache | Folder in the home folder |
+| --- | --- |
+| Xcode device support | `Library/Developer/Xcode/iOS DeviceSupport` (and watchOS, tvOS, visionOS) |
+| Simulator caches | `Library/Developer/CoreSimulator/Caches` |
+| App and tool caches | `Library/Caches`, `.cache` |
+| Cargo | `.cargo/registry/cache`, `.cargo/registry/src`, `.cargo/git/db`, `.cargo/git/checkouts` |
+| npm, Bun, Yarn | `.npm/_cacache`, `.npm/_npx`, `.npm/_logs`, `.bun/install/cache`, `.yarn/berry/cache` |
+| pnpm | each store in `Library/pnpm/store` |
+| Gradle | `.gradle/caches`, `.gradle/wrapper/dists` |
+
 Terraform state, backend metadata and lockfiles are kept. Folders with custom
 names such as `cache` or `dist` are never offered automatically.
 

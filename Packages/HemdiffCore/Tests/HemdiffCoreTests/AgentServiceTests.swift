@@ -114,6 +114,32 @@ final class AgentServiceTests: XCTestCase {
     }
     XCTAssertTrue(FileManager.default.fileExists(atPath: f.output.path))
   }
+  func testToolCacheKindsAreNeitherListedNorPlanned() throws {
+    let f = try Fixture()
+    defer { f.cleanup() }
+    let containerKinds = Set(ArtifactKind.allCases.filter(\.isKnownContainerArtifact))
+    try f.service.grant(rootID: f.rootID, kinds: containerKinds.union([.nextBuild]))
+    var ids: [String] = []
+    for container in ArtifactContainers.all(in: f.root) {
+      let name: String
+      switch container.children {
+      case .each: name = "Example"
+      case let .named(names): name = names[0]
+      }
+      let child = container.url.appendingPathComponent(name)
+      try FileManager.default.createDirectory(at: child, withIntermediateDirectories: true)
+      try Data("cached".utf8).write(to: child.appendingPathComponent("payload"))
+      ids.append("\(container.kind.rawValue):\(child.standardizedFileURL.path)")
+    }
+    let inventory = try f.service.inventory()
+    XCTAssertEqual(inventory.candidates.map(\.artifact.kind), [.nextBuild])
+    for id in ids {
+      XCTAssertThrowsError(try f.service.prepare(candidateIDs: [id]), id)
+    }
+    for container in ArtifactContainers.all(in: f.root) {
+      XCTAssertTrue(FileManager.default.fileExists(atPath: container.url.path))
+    }
+  }
   func testReadConfigurationDoesNotAuthorizeDeletion() throws {
     let f = try Fixture()
     defer { f.cleanup() }

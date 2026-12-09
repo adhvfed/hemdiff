@@ -84,17 +84,16 @@ public struct ArtifactReclaimer: Sendable {
 
     private func validateKnownContainerArtifact(_ artifact: Artifact) throws {
         let url = artifact.url.standardizedFileURL
-        let containerURL = artifact.projectURL.standardizedFileURL
-        let expectedContainer = ArtifactContainers
-            .xcodeDerivedDataRoot(in: homeDirectory)
-
-        guard artifact.kind == .xcodeDerivedData,
-              containerURL == expectedContainer,
-              url.deletingLastPathComponent() == containerURL,
-              url.lastPathComponent != containerURL.lastPathComponent
+        // The artifact's project path is its container, so the container is
+        // also what the deletion engine opens as the project folder.
+        guard let container = ArtifactContainers.container(for: artifact, in: homeDirectory),
+              artifact.projectURL.standardizedFileURL.path == container.url.path,
+              url.path != container.url.path,
+              url.lastPathComponent != container.url.lastPathComponent
         else {
             throw ReclaimValidationError.unexpectedPath
         }
+        let containerURL = container.url
 
         var isDirectory: ObjCBool = false
         guard FileManager.default.fileExists(

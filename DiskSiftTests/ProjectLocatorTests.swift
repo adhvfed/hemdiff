@@ -41,6 +41,40 @@ final class ProjectLocatorTests: XCTestCase {
         XCTAssertEqual(marker.artifactURL, project.standardizedFileURL)
     }
 
+    func testKnownContainerMarkersListOnlyAllowedChildFolders() throws {
+        let fixture = try TemporaryDirectory()
+        defer { fixture.remove() }
+        let manager = FileManager.default
+        let home = fixture.url
+        for folder in [
+            "Library/Caches/com.example.App", "Library/Caches/.hidden", ".cargo/registry/cache",
+            ".cargo/registry/index", ".npm/_cacache", "Outside",
+        ] {
+            try manager.createDirectory(at: home.appendingPathComponent(folder), withIntermediateDirectories: true)
+        }
+        try Data("file".utf8).write(to: home.appendingPathComponent("Library/Caches/file.db"))
+        try manager.createSymbolicLink(
+            at: home.appendingPathComponent("Library/Caches/Linked"),
+            withDestinationURL: home.appendingPathComponent("Outside")
+        )
+        // An unreadable container is skipped without hiding the others.
+        let npm = home.appendingPathComponent(".npm")
+        try manager.setAttributes([.posixPermissions: 0], ofItemAtPath: npm.path)
+        defer { try? manager.setAttributes([.posixPermissions: 0o755], ofItemAtPath: npm.path) }
+
+        let found = try ProjectLocator.knownContainerMarkers(in: home)
+
+        let standardHome = home.standardizedFileURL.path
+        let children = Set(found.markers.map { marker in
+            String(marker.artifactURL!.path.dropFirst(standardHome.count + 1))
+        })
+        XCTAssertEqual(children, ["Library/Caches/com.example.App", ".cargo/registry/cache"])
+        XCTAssertEqual(found.errorsSkipped, 1)
+        let app = try XCTUnwrap(found.markers.first { $0.kind == .appCache })
+        XCTAssertEqual(app.projectURL.path, home.appendingPathComponent("Library/Caches").standardizedFileURL.path)
+        XCTAssertEqual(app.scopeRoot.path, standardHome)
+    }
+
     func testAutomaticDiscoveryExcludesPrivacyManagedHomeFolders() {
         let home = URL(fileURLWithPath: "/Users/example", isDirectory: true)
 

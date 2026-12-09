@@ -1,5 +1,6 @@
 import XCTest
 
+import HemdiffCore
 @testable import HemdiffAgentKit
 
 final class CommandTests: XCTestCase {
@@ -30,6 +31,13 @@ final class CommandTests: XCTestCase {
       ["execute", "plan", "--approved", "true"], ["plan"], ["mcp", "--root", "/"],
     ] {
       XCTAssertThrowsError(try Command(arguments: args), "Accepted \(args)")
+    }
+  }
+  func testRejectGrantsForToolCacheKinds() {
+    for kind in ArtifactKind.allCases where kind.isKnownContainerArtifact {
+      XCTAssertFalse(Command.supportedKinds.contains(kind), kind.rawValue)
+      XCTAssertThrowsError(
+        try Command(arguments: ["permissions", "grant", "root", kind.rawValue]), kind.rawValue)
     }
   }
   func testToolArgumentsRejectAuthorityAndUnexpectedKeys() throws {

@@ -402,6 +402,7 @@ struct ArtifactScanner: Sendable {
                 filesVisited += measured.files
                 directoriesVisited += measured.directories
                 errorsSkipped += measured.errors
+                guard isListed(candidate.marker.kind, allocatedBytes: measured.bytes) else { continue }
 
                 let projectPath = candidate.marker.projectURL.path
                 let repository: GitRepository?
@@ -469,6 +470,17 @@ struct ArtifactScanner: Sendable {
             directoriesVisited: directoriesVisited,
             errorsSkipped: errorsSkipped
         )
+    }
+
+    /// Tool caches such as ~/Library/Caches hold hundreds of tiny folders, so
+    /// only cache folders of at least this size are listed.
+    static let smallestListedCacheBytes: Int64 = 16 * 1024 * 1024
+
+    /// Build output and Xcode DerivedData are always listed. Other tool cache
+    /// folders are listed only from `smallestListedCacheBytes` up.
+    static func isListed(_ kind: ArtifactKind, allocatedBytes: Int64) -> Bool {
+        guard kind.isKnownContainerArtifact, kind != .xcodeDerivedData else { return true }
+        return allocatedBytes >= smallestListedCacheBytes
     }
 
     private static func measureCandidate(

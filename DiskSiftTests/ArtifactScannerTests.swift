@@ -81,6 +81,55 @@ final class ArtifactScannerTests: XCTestCase {
         XCTAssertFalse(snapshot.artifacts.contains { $0.path == linked.path })
     }
 
+    func testFindsLargeToolCachesInHomeFolderAndCleansOne() async throws {
+        let home = try TemporaryDirectory()
+        defer { home.remove() }
+        let large = Int(ArtifactScanner.smallestListedCacheBytes) + 1_048_576
+        try home.dataFile("Library/Caches/com.example.Large/blob", byteCount: large)
+        try home.dataFile("Library/Caches/com.example.Small/blob", byteCount: 4_096)
+        try home.dataFile("Library/Caches/.hidden/blob", byteCount: large)
+        try home.dataFile(".cargo/registry/cache/crate", byteCount: large)
+        try home.dataFile(".cargo/registry/index/entry", byteCount: large)
+        try home.dataFile(".gradle/caches/jar", byteCount: large)
+        try home.dataFile("Library/Developer/Xcode/DerivedData/Small-abc/products", byteCount: 4_096)
+
+        let scanner = ArtifactScanner(locator: ProjectLocator(indexedPaths: { _ in [] }))
+        let snapshot = try await scanner.scan(configuration: ScanConfiguration(
+            automaticDiscoveryRoot: home.url, explicitRoots: []
+        ))
+
+        let found = Dictionary(uniqueKeysWithValues: snapshot.artifacts.map {
+            (String($0.path.dropFirst(home.url.standardizedFileURL.path.count + 1)), $0.kind)
+        })
+        XCTAssertEqual(found, [
+            "Library/Caches/com.example.Large": .appCache,
+            ".cargo/registry/cache": .packageCache,
+            ".gradle/caches": .packageCache,
+            "Library/Developer/Xcode/DerivedData/Small-abc": .xcodeDerivedData,
+        ])
+
+        let target = try XCTUnwrap(snapshot.artifacts.first { $0.kind == .appCache })
+        XCTAssertEqual(target.projectName, "com.example.Large")
+        let cleanup = InteractiveCleanup(
+            validator: ArtifactReclaimer(homeDirectory: home.url),
+            activity: IdleCacheActivity(),
+            quietInterval: 0,
+            coordinationDirectory: home.url.appendingPathComponent("coordination")
+        )
+        let plan = try cleanup.prepare([target], allowingActiveOutput: true)
+        let result = cleanup.execute(plan)
+        XCTAssertEqual(result.reclaimedIDs, [target.id], "\(result.failures)")
+        XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+        for sibling in [
+            "Library/Caches/com.example.Small", "Library/Caches/.hidden", ".cargo/registry/cache",
+        ] {
+            XCTAssertTrue(
+                FileManager.default.fileExists(atPath: home.url.appendingPathComponent(sibling).path),
+                sibling
+            )
+        }
+    }
+
     func testFindsOnlyFoldersWithMatchingProjectMarkers() async throws {
         let fixture = try TemporaryDirectory()
         defer { fixture.remove() }
@@ -197,6 +246,12 @@ final class ArtifactScannerTests: XCTestCase {
         XCTAssertEqual(snapshot.artifacts.count, 1)
         XCTAssertEqual(artifact.projectName, "feature-cleanup")
         XCTAssertEqual(artifact.worktreeName, "feature-cleanup")
+    }
+}
+
+private struct IdleCacheActivity: ArtifactActivityChecking {
+    func assess(project: URL, artifact: URL) throws -> ActivityAssessment {
+        .init(state: .noDetectedActivity, detail: "Fixture")
     }
 }
 

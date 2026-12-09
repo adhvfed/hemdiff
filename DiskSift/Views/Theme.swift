@@ -20,7 +20,8 @@ enum DiskSiftTheme {
         switch kind {
         case .rustTarget: rust
         case .nodeModules, .nextBuild, .turboCache: accent
-        case .xcodeDerivedData, .swiftBuild: violet
+        case .xcodeDerivedData, .swiftBuild, .xcodeDeviceSupport, .simulatorCache: violet
+        case .appCache, .packageCache: .gray
         case .terraformProviders: .blue
         case .pytestCache, .ruffCache, .mypyCache: .yellow
         case .mavenTarget, .gradleBuild: .orange

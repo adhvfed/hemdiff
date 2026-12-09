@@ -14,6 +14,7 @@ public enum ArtifactKind: String, Codable, CaseIterable, Identifiable, Sendable 
     case xcodeDerivedData
     case swiftBuild
     case turboCache, terraformProviders, pytestCache, ruffCache, mypyCache, mavenTarget, gradleBuild
+    case xcodeDeviceSupport, simulatorCache, appCache, packageCache
 
     public var id: String { rawValue }
 
@@ -31,6 +32,10 @@ public enum ArtifactKind: String, Codable, CaseIterable, Identifiable, Sendable 
         case .mypyCache: "mypy cache"
         case .mavenTarget: "Maven target"
         case .gradleBuild: "Gradle build"
+        case .xcodeDeviceSupport: "Xcode device support"
+        case .simulatorCache: "Simulator cache"
+        case .appCache: "App cache"
+        case .packageCache: "Package cache"
         }
     }
 
@@ -48,6 +53,10 @@ public enum ArtifactKind: String, Codable, CaseIterable, Identifiable, Sendable 
         case .mypyCache: ".mypy_cache"
         case .mavenTarget: "target"
         case .gradleBuild: "build"
+        case .xcodeDeviceSupport: "DeviceSupport"
+        case .simulatorCache: "Caches"
+        case .appCache: "Caches"
+        case .packageCache: "cache"
         }
     }
 
@@ -57,7 +66,7 @@ public enum ArtifactKind: String, Codable, CaseIterable, Identifiable, Sendable 
         switch self {
         case .rustTarget: ["Cargo.toml"]
         case .nodeModules, .nextBuild: ["package.json"]
-        case .xcodeDerivedData: []
+        case .xcodeDerivedData, .xcodeDeviceSupport, .simulatorCache, .appCache, .packageCache: []
         case .swiftBuild: ["Package.swift"]
         case .turboCache: ["turbo.json", "turbo.jsonc"]
         case .terraformProviders: [".terraform.lock.hcl"]
@@ -75,6 +84,10 @@ public enum ArtifactKind: String, Codable, CaseIterable, Identifiable, Sendable 
         case .terraformProviders: "Run tofu init or terraform init to download providers again. State and lockfiles are kept."
         case .nextBuild: "Stop the Next.js server first. Rebuild before running next start."
         case .turboCache, .pytestCache, .ruffCache, .mypyCache: "The next run recreates the cache."
+        case .xcodeDeviceSupport: "Xcode copies the symbols again the next time the device is connected."
+        case .simulatorCache: "Simulators rebuild the cache when they start."
+        case .appCache: "Apps rebuild the cache when they need it. Quit the app first."
+        case .packageCache: "Packages are downloaded again when a build needs them."
         default: "Build output will be recreated on the next build."
         }
     }
@@ -83,15 +96,21 @@ public enum ArtifactKind: String, Codable, CaseIterable, Identifiable, Sendable 
         switch self {
         case .rustTarget: "Rust"
         case .nodeModules, .nextBuild, .turboCache: "Node"
-        case .swiftBuild, .xcodeDerivedData: "Swift / Xcode"
+        case .swiftBuild, .xcodeDerivedData, .xcodeDeviceSupport, .simulatorCache: "Swift / Xcode"
+        case .appCache, .packageCache: "Caches"
         case .terraformProviders: "Infrastructure"
         case .pytestCache, .ruffCache, .mypyCache: "Python"
         case .mavenTarget, .gradleBuild: "JVM"
         }
     }
 
+    /// True for kinds found in a known tool cache in the home folder (see
+    /// `ArtifactContainers`) instead of next to a project marker.
     public var isKnownContainerArtifact: Bool {
-        self == .xcodeDerivedData
+        switch self {
+        case .xcodeDerivedData, .xcodeDeviceSupport, .simulatorCache, .appCache, .packageCache: true
+        default: false
+        }
     }
 }
 
@@ -164,13 +183,10 @@ public struct Artifact: Identifiable, Codable, Hashable, Sendable {
     public var projectURL: URL { URL(fileURLWithPath: projectPath) }
     public var projectName: String {
         switch kind {
-        case .xcodeDerivedData:
-            if url.lastPathComponent == "ModuleCache.noindex" {
-                return "Module cache"
-            }
-            return url.lastPathComponent
+        case .xcodeDerivedData where url.lastPathComponent == "ModuleCache.noindex":
+            return "Module cache"
         default:
-            return projectURL.lastPathComponent
+            return kind.isKnownContainerArtifact ? url.lastPathComponent : projectURL.lastPathComponent
         }
     }
 }

@@ -21,7 +21,8 @@ hemdiff inventory
 Adding a root grants **read scope only**. Inventory includes the host ID, root IDs,
 candidate IDs, evidence, allocation estimates and whether each candidate is
 currently authorized for cleanup. The inventory covers recognized artifacts, not
-all files on the disk. Xcode DerivedData is not exposed by the headless service.
+all files on the disk. Xcode DerivedData and the tool caches in the home folder
+are not exposed by the headless service.
 
 To authorize cleanup, use the root ID returned above and list the permitted kinds:
 

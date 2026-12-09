@@ -360,29 +360,25 @@ struct ProjectLocator: Sendable {
         var result = AutomaticDiscoveryResult()
         let homePath = automaticRoot.standardizedFileURL.path
 
-        let derivedLock = NSLock()
-        var derivedMarkers = Set<ProjectMarker>()
-        var derivedError = false
-        var derivedCancelled = false
-        let derivedGroup = DispatchGroup()
-        let locatorCopy = self
+        let containerLock = NSLock()
+        var containerMarkers = Set<ProjectMarker>()
+        var containerErrors = 0
+        var containerCancelled = false
+        let containerGroup = DispatchGroup()
 
-        derivedGroup.enter()
+        containerGroup.enter()
         DispatchQueue.global(qos: .utility).async {
-            defer { derivedGroup.leave() }
+            defer { containerGroup.leave() }
             do {
-                let found = try locatorCopy.xcodeDerivedDataMarkers(in: automaticRoot, isCancelled: isCancelled)
-                derivedLock.lock()
-                derivedMarkers = found
-                derivedLock.unlock()
-            } catch is CancellationError {
-                derivedLock.lock()
-                derivedCancelled = true
-                derivedLock.unlock()
+                let found = try Self.knownContainerMarkers(in: automaticRoot, isCancelled: isCancelled)
+                containerLock.lock()
+                containerMarkers = found.markers
+                containerErrors = found.errorsSkipped
+                containerLock.unlock()
             } catch {
-                derivedLock.lock()
-                derivedError = true
-                derivedLock.unlock()
+                containerLock.lock()
+                containerCancelled = true
+                containerLock.unlock()
             }
         }
 
@@ -418,13 +414,12 @@ struct ProjectLocator: Sendable {
             result.errorsSkipped += 1
         }
 
-        derivedGroup.wait()
-        if derivedCancelled {
+        containerGroup.wait()
+        if containerCancelled {
             result.cancelled = true
-        } else if derivedError {
-            result.errorsSkipped += 1
         } else {
-            result.markers.formUnion(derivedMarkers)
+            result.markers.formUnion(containerMarkers)
+            result.errorsSkipped += containerErrors
         }
         return result
     }
@@ -1053,32 +1048,43 @@ struct ProjectLocator: Sendable {
         return result
     }
 
-    private func xcodeDerivedDataMarkers(
+    /// One marker per allowed child folder of each known tool cache in the home
+    /// folder. Missing containers, files and links are skipped. A container that
+    /// cannot be read counts as one skipped error and does not stop the others.
+    /// Throws only `CancellationError`.
+    static func knownContainerMarkers(
         in home: URL,
         isCancelled: @escaping @Sendable () -> Bool = { Task.isCancelled }
-    ) throws -> Set<ProjectMarker> {
-        let root = Self.xcodeDerivedDataRoot(in: home).standardizedFileURL
-        guard PathSafety.isDirectory(root) else {
-            return []
-        }
-
-        let listing = try FastFilesystem.listDirectory(atPath: root.path)
+    ) throws -> (markers: Set<ProjectMarker>, errorsSkipped: Int) {
         let scope = home.standardizedFileURL
-        let prefix = root.path == "/" ? "/" : root.path + "/"
         var markers = Set<ProjectMarker>()
-        for entry in listing.entries {
+        var errorsSkipped = 0
+        for container in ArtifactContainers.all(in: home) {
             if isCancelled() { throw CancellationError() }
-            guard !entry.name.hasPrefix("."), entry.kind == .directory else { continue }
-            markers.insert(
-                ProjectMarker(
-                    projectURL: root,
-                    kind: .xcodeDerivedData,
-                    scopeRoot: scope,
-                    artifactURL: URL(fileURLWithPath: prefix + entry.name)
+            let root = container.url
+            guard PathSafety.isDirectory(root) else { continue }
+            let listing: FastDirectoryListing
+            do {
+                listing = try FastFilesystem.listDirectory(atPath: root.path)
+            } catch {
+                errorsSkipped += 1
+                continue
+            }
+            errorsSkipped += listing.errors
+            let prefix = root.path == "/" ? "/" : root.path + "/"
+            for entry in listing.entries {
+                guard entry.kind == .directory, container.children.allows(entry.name) else { continue }
+                markers.insert(
+                    ProjectMarker(
+                        projectURL: root,
+                        kind: container.kind,
+                        scopeRoot: scope,
+                        artifactURL: URL(fileURLWithPath: prefix + entry.name)
+                    )
                 )
-            )
+            }
         }
-        return markers
+        return (markers, errorsSkipped)
     }
 
     private static func lastPathComponent(of path: String) -> String {

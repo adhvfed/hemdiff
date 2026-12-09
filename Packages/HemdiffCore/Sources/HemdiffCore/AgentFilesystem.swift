@@ -182,7 +182,7 @@ struct ArtifactFilesystem {
         markers[name] = node
       }
     }
-    guard !markers.isEmpty || (validatedKnownContainer && artifact.kind == .xcodeDerivedData) else {
+    guard !markers.isEmpty || (validatedKnownContainer && artifact.kind.isKnownContainerArtifact) else {
       throw AgentServiceError.refused("No bounded project marker evidence")
     }
     if artifact.kind == .terraformProviders {

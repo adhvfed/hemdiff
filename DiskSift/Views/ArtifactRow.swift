@@ -27,6 +27,10 @@ struct ArtifactIcon: View {
             case .xcodeDerivedData, .swiftBuild:
                 Image(systemName: "hammer")
                     .font(.system(size: size * 0.82, weight: .medium))
+            case .xcodeDeviceSupport, .simulatorCache:
+                Image(systemName: "iphone").font(.system(size: size * 0.8))
+            case .appCache, .packageCache:
+                Image(systemName: "archivebox").font(.system(size: size * 0.8))
             }
         }
         .foregroundStyle(DiskSiftTheme.color(for: kind))

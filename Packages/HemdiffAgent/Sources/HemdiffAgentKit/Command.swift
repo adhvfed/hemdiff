@@ -24,7 +24,7 @@ public struct Command: Sendable {
   public let stateDirectory: URL?
   public let operation: Operation
   public static let version = "0.1.0"
-  public static let supportedKinds = ArtifactKind.allCases.filter { $0 != .xcodeDerivedData }
+  public static let supportedKinds = ArtifactKind.allCases.filter { !$0.isKnownContainerArtifact }
   public static var help: String {
     """
     Hemdiff — inspect and reclaim developer build artifacts
