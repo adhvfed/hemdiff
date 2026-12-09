@@ -66,7 +66,8 @@ typedef enum {
     HMD_REMOVE_MOUNT_OR_SPECIAL = 3,
     HMD_REMOVE_TOO_DEEP = 4,
     HMD_REMOVE_IO_ERROR = 5,
-    HMD_REMOVE_CANCELLED = 6
+    HMD_REMOVE_CANCELLED = 6,
+    HMD_REMOVE_PERMISSION = 7
 } hmd_remove_reason;
 
 int hmd_has_symlink_in_path(const char *path);
@@ -91,7 +92,9 @@ int hmd_remove_tree(const char *parent_path,
                     int (*cancelled)(void *), void *context,
                     int64_t *out_bytes,
                     int *out_kept_repositories,
+                    int64_t *live_bytes,
                     int *out_reason);
+int64_t hmd_load_i64(const int64_t *value);
 uint32_t hmd_uid(void);
 int hmd_pid(void);
 #endif

@@ -344,6 +344,7 @@ struct ArtifactFilesystem {
   static func removeActiveFast(
     _ artifact: Artifact,
     stamp: ArtifactStamp,
+    progress: FastFilesystem.RemovalProgress? = nil,
     cancelled: () -> Bool
   ) throws -> FastFilesystem.TreeRemoval {
     guard let expected = stamp.nodes[""] else {
@@ -364,6 +365,8 @@ struct ArtifactFilesystem {
         return AgentServiceError.refused("Build output is nested too deeply to \(phase == "before deletion" ? "inspect" : "delete")")
       case .ioError:
         return AgentServiceError.refused("Could not remove artifact directory. A running build may be recreating files.")
+      case .permissionDenied:
+        return AgentServiceError.refused("Some files are locked or owned by another user, so they could not be removed")
       case .cancelled:
         return CancellationError()
       }
@@ -390,6 +393,7 @@ struct ArtifactFilesystem {
         expectedMountID: expected.mountID,
         expectedInode: expected.inode,
         maxThreads: threads,
+        progress: progress,
         cancelled: cancelled
       )
     } catch let reason as FastFilesystem.RemovalFailureReason {

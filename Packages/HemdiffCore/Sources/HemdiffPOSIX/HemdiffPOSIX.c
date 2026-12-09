@@ -274,6 +274,7 @@ int hmd_exists(int directory, const char *name) {
     return fstatat(directory, name, &value, AT_SYMLINK_NOFOLLOW) == 0;
 }
 uint32_t hmd_uid(void) { return getuid(); }
+int64_t hmd_load_i64(const int64_t *value) { return __atomic_load_n(value, __ATOMIC_RELAXED); }
 int hmd_pid(void) { return getpid(); }
 
 // Only bounded regular marker files are read. Never follow a replaced marker link.
@@ -1763,6 +1764,7 @@ typedef struct {
     size_t next_idx;
     pthread_mutex_t lock;
     int64_t total_bytes;
+    int64_t *live_bytes;
     int kept_repositories;
     int stop_reason;
 } hmd_remove_state;
@@ -1788,6 +1790,27 @@ static inline void remove_fail(hmd_remove_state *st, int reason) {
 static inline int64_t hmd_stat_alloc_bytes(const hmd_stat *info) {
     uint64_t cap = (uint64_t)INT64_MAX / 512ULL;
     return (int64_t)(info->blocks > cap ? cap : info->blocks) * 512LL;
+}
+
+// A failed unlink or open is a permission problem when the kernel says so
+// (an immutable flag, a file owned by another user). Everything else is I/O.
+static inline void remove_fail_errno(hmd_remove_state *st) {
+    remove_fail(st, (errno == EACCES || errno == EPERM) ? HMD_REMOVE_PERMISSION : HMD_REMOVE_IO_ERROR);
+}
+
+// Bytes of one removed entry, also published to the caller's live counter.
+static inline int64_t remove_count(hmd_remove_state *st, int64_t bytes) {
+    if (st->live_bytes && bytes > 0) __atomic_add_fetch(st->live_bytes, bytes, __ATOMIC_RELAXED);
+    return bytes;
+}
+
+// Entries of a directory without owner write or search permission cannot be unlinked.
+// Tools such as the Go module cache create whole trees like that. The directory was
+// opened without following links and its identity was checked, so granting the owner
+// access changes only a folder that is about to be deleted.
+static inline void remove_make_writable(int dir_fd, const hmd_stat *info) {
+    if ((info->mode & S_IRWXU) == S_IRWXU || info->uid != geteuid()) return;
+    (void)fchmod(dir_fd, (mode_t)((info->mode & 07777) | S_IRWXU));
 }
 
 // Returns 0 when the directory is now empty, 1 when it still holds a kept repository
@@ -1850,7 +1873,7 @@ static int remove_dir_recursive(hmd_remove_state *st, int dirfd_val, int depth, 
         if (is_dir) {
             int child_fd = openat(dirfd_val, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
             if (child_fd < 0) {
-                remove_fail(st, HMD_REMOVE_IO_ERROR);
+                remove_fail_errno(st);
                 break;
             }
             hmd_stat child_st;
@@ -1862,6 +1885,7 @@ static int remove_dir_recursive(hmd_remove_state *st, int dirfd_val, int depth, 
                 remove_fail(st, HMD_REMOVE_REPLACED);
                 break;
             }
+            remove_make_writable(child_fd, &child_st);
             int64_t child_bytes = 0;
             int rc = remove_dir_recursive(st, child_fd, depth + 1, &child_bytes);
             close(child_fd);
@@ -1872,16 +1896,16 @@ static int remove_dir_recursive(hmd_remove_state *st, int dirfd_val, int depth, 
                 continue;
             }
             if (unlinkat(dirfd_val, name, AT_REMOVEDIR) != 0) {
-                remove_fail(st, HMD_REMOVE_IO_ERROR);
+                remove_fail_errno(st);
                 break;
             }
-            removed = add_clamped_i64(removed, hmd_stat_alloc_bytes(&info));
+            removed = add_clamped_i64(removed, remove_count(st, hmd_stat_alloc_bytes(&info)));
         } else {
             if (unlinkat(dirfd_val, name, 0) != 0) {
-                remove_fail(st, HMD_REMOVE_IO_ERROR);
+                remove_fail_errno(st);
                 break;
             }
-            removed = add_clamped_i64(removed, hmd_stat_alloc_bytes(&info));
+            removed = add_clamped_i64(removed, remove_count(st, hmd_stat_alloc_bytes(&info)));
         }
     }
     closedir(dir);
@@ -1909,7 +1933,7 @@ static void *remove_worker(void *arg) {
         uint64_t expected_ino = st->top_inodes[idx];
         int child_fd = openat(st->root_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
         if (child_fd < 0) {
-            remove_fail(st, HMD_REMOVE_IO_ERROR);
+            remove_fail_errno(st);
             break;
         }
         hmd_stat child_st;
@@ -1921,6 +1945,7 @@ static void *remove_worker(void *arg) {
             remove_fail(st, HMD_REMOVE_REPLACED);
             break;
         }
+        remove_make_writable(child_fd, &child_st);
         int64_t sub_bytes = 0;
         int rc = remove_dir_recursive(st, child_fd, 1, &sub_bytes);
         close(child_fd);
@@ -1928,10 +1953,10 @@ static void *remove_worker(void *arg) {
         worker_bytes = add_clamped_i64(worker_bytes, sub_bytes);
         if (rc > 0) continue;
         if (unlinkat(st->root_fd, name, AT_REMOVEDIR) != 0) {
-            remove_fail(st, HMD_REMOVE_IO_ERROR);
+            remove_fail_errno(st);
             break;
         }
-        worker_bytes = add_clamped_i64(worker_bytes, st->top_bytes[idx]);
+        worker_bytes = add_clamped_i64(worker_bytes, remove_count(st, st->top_bytes[idx]));
     }
 
     pthread_mutex_lock(&st->lock);
@@ -1969,6 +1994,7 @@ int hmd_remove_tree(const char *parent_path,
                     int (*cancelled)(void *), void *context,
                     int64_t *out_bytes,
                     int *out_kept_repositories,
+                    int64_t *live_bytes,
                     int *out_reason) {
     if (out_bytes) *out_bytes = 0;
     if (out_kept_repositories) *out_kept_repositories = 0;
@@ -2014,8 +2040,10 @@ int hmd_remove_tree(const char *parent_path,
     st.expected_mount_id = expected_mount_id;
     st.cancelled = cancelled;
     st.cancel_ctx = context;
+    st.live_bytes = live_bytes;
     st.stop_reason = HMD_REMOVE_OK;
     pthread_mutex_init(&st.lock, NULL);
+    remove_make_writable(root_fd, &root_st);
 
     size_t top_cap = 0;
     int dup_fd = dup(root_fd);
@@ -2075,10 +2103,10 @@ int hmd_remove_tree(const char *parent_path,
                     st.top_count++;
                 } else if (S_ISREG(info.mode) || S_ISLNK(info.mode)) {
                     if (unlinkat(root_fd, ename, 0) != 0) {
-                        remove_fail(&st, HMD_REMOVE_IO_ERROR);
+                        remove_fail_errno(&st);
                         break;
                     }
-                    st.total_bytes = add_clamped_i64(st.total_bytes, hmd_stat_alloc_bytes(&info));
+                    st.total_bytes = add_clamped_i64(st.total_bytes, remove_count(&st, hmd_stat_alloc_bytes(&info)));
                 } else {
                     remove_fail(&st, HMD_REMOVE_MOUNT_OR_SPECIAL);
                     break;
@@ -2126,9 +2154,9 @@ int hmd_remove_tree(const char *parent_path,
 
     if (st.stop_reason == HMD_REMOVE_OK && st.kept_repositories == 0) {
         if (unlinkat(parent_fd, name, AT_REMOVEDIR) != 0) {
-            st.stop_reason = HMD_REMOVE_IO_ERROR;
+            st.stop_reason = (errno == EACCES || errno == EPERM) ? HMD_REMOVE_PERMISSION : HMD_REMOVE_IO_ERROR;
         } else {
-            st.total_bytes = add_clamped_i64(st.total_bytes, hmd_stat_alloc_bytes(&root_st));
+            st.total_bytes = add_clamped_i64(st.total_bytes, remove_count(&st, hmd_stat_alloc_bytes(&root_st)));
         }
     }
 

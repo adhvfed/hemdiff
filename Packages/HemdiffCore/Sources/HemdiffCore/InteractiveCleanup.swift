@@ -13,6 +13,51 @@ public struct InteractiveCleanupPlan: Sendable {
   fileprivate let serviceID: UUID
 }
 
+/// A running cleanup, readable from another thread. An interface reads `state` on a timer
+/// to show the bytes freed so far and the folder being deleted.
+public final class CleanupProgress: @unchecked Sendable {
+  public struct State: Equatable, Sendable {
+    public var removedBytes: Int64 = 0
+    public var currentPath: String?
+    public var removedIDs = Set<Artifact.ID>()
+    public var failures: [Artifact.ID: String] = [:]
+  }
+
+  let removal = FastFilesystem.RemovalProgress()
+  private let lock = NSLock()
+  private var current = State()
+
+  public init() {}
+
+  public var state: State {
+    lock.lock()
+    var copy = current
+    lock.unlock()
+    copy.removedBytes = removal.removedBytes
+    return copy
+  }
+
+  func begin(_ artifact: Artifact) {
+    lock.lock()
+    current.currentPath = artifact.path
+    lock.unlock()
+  }
+
+  func removed(_ artifact: Artifact) {
+    lock.lock()
+    current.removedIDs.insert(artifact.id)
+    current.currentPath = nil
+    lock.unlock()
+  }
+
+  func failed(_ artifact: Artifact, _ message: String) {
+    lock.lock()
+    current.failures[artifact.id] = message
+    current.currentPath = nil
+    lock.unlock()
+  }
+}
+
 /// Uses the same no-follow inspection and deletion engine as host-local agent cleanup.
 /// Interactive confirmation supplies authorization; headless grants are not consulted.
 public struct InteractiveCleanup: Sendable {
@@ -139,9 +184,10 @@ public struct InteractiveCleanup: Sendable {
       preparationFailures: [:], serviceID: serviceID)
   }
 
-  public func execute(_ plan: InteractiveCleanupPlan, cancelled: () -> Bool = { false })
-    -> ReclaimResult
-  {
+  public func execute(
+    _ plan: InteractiveCleanupPlan, progress: CleanupProgress? = nil,
+    cancelled: () -> Bool = { false }
+  ) -> ReclaimResult {
     var removed = Set<String>()
     var bytes: Int64 = 0
     var failures: [String: String] = [:]
@@ -159,13 +205,16 @@ public struct InteractiveCleanup: Sendable {
           for artifact in plan.artifacts {
             if let refusal = plan.preparationFailures[artifact.id] {
               failures[artifact.id] = refusal
+              progress?.failed(artifact, refusal)
               continue
             }
             guard Date() < plan.expiresAt else {
               failures[artifact.id] = "Cleanup review expired. Review the folders again."
+              progress?.failed(artifact, failures[artifact.id]!)
               continue
             }
             do {
+              progress?.begin(artifact)
               let current = try inspectLocation(artifact, cancelled: cancelled)
               guard let reviewed = plan.snapshots[artifact.id],
                 reviewed.matchesLocation(current) else {
@@ -176,14 +225,16 @@ public struct InteractiveCleanup: Sendable {
                 throw AgentServiceError.refused("Cleanup review expired. Review the folders again.")
               }
               let removal = try ArtifactFilesystem.removeActiveFast(
-                artifact, stamp: current, cancelled: cancelled)
+                artifact, stamp: current, progress: progress?.removal, cancelled: cancelled)
               bytes = bytes.addingClamped(removal.removedBytes)
               keptRepositories += removal.keptRepositories
               removed.insert(artifact.id)
+              progress?.removed(artifact)
             } catch is CancellationError {
               throw CancellationError()
             } catch {
               failures[artifact.id] = error.localizedDescription
+              progress?.failed(artifact, error.localizedDescription)
             }
           }
           return

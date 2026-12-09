@@ -244,6 +244,33 @@ final class InteractiveCleanupTests: XCTestCase {
       try String(contentsOf: artifact.url.appendingPathComponent("output"), encoding: .utf8), "original")
   }
 
+  func testProgressReportsEachFolderAndTheBytesRemoved() throws {
+    let (home, unavailable) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    try FileManager.default.removeItem(at: unavailable.url)
+    let output = unavailable.projectURL.appendingPathComponent("node_modules")
+    try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+    try Data(repeating: 5, count: 65_536).write(to: output.appendingPathComponent("package.tgz"))
+    let available = Artifact(
+      kind: .nodeModules, path: output.path, projectPath: unavailable.projectPath,
+      allocatedBytes: 65_536, createdAt: nil, modifiedAt: nil,
+      fileIdentity: try ArtifactFileIdentity.capture(at: output))
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+    let plan = try service.prepare([unavailable, available], allowingActiveOutput: true)
+    let progress = CleanupProgress()
+    XCTAssertEqual(progress.state, CleanupProgress.State())
+
+    let result = service.execute(plan, progress: progress)
+
+    let state = progress.state
+    XCTAssertEqual(state.removedIDs, [available.id])
+    XCTAssertEqual(state.failures[unavailable.id], result.failures[unavailable.id])
+    XCTAssertEqual(state.removedBytes, result.reclaimedBytes)
+    XCTAssertGreaterThanOrEqual(state.removedBytes, 65_536)
+    XCTAssertNil(state.currentPath)
+  }
+
   func testUnavailableCachedFolderDoesNotBlockOtherSelectedOutput() throws {
     let (home, unavailable) = try fixture()
     defer { try? FileManager.default.removeItem(at: home) }

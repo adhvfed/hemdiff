@@ -130,6 +130,22 @@ public enum FastFilesystem {
     case tooDeep = 4
     case ioError = 5
     case cancelled = 6
+    case permissionDenied = 7
+  }
+
+  /// Bytes removed so far by a running `removeTree`. Another thread can read it while
+  /// the removal runs, so an interface can show progress.
+  public final class RemovalProgress: @unchecked Sendable {
+    fileprivate let counter: UnsafeMutablePointer<Int64>
+
+    public init() {
+      counter = .allocate(capacity: 1)
+      counter.initialize(to: 0)
+    }
+
+    deinit { counter.deallocate() }
+
+    public var removedBytes: Int64 { hmd_load_i64(counter) }
   }
 
   /// What `removeTree` did. With `keptRepositories > 0` the tree still exists and holds
@@ -188,6 +204,7 @@ public enum FastFilesystem {
     expectedMountID: UInt64,
     expectedInode: UInt64,
     maxThreads: Int = 4,
+    progress: RemovalProgress? = nil,
     cancelled: () -> Bool = { false }
   ) throws -> TreeRemoval {
     if cancelled() { throw CancellationError() }
@@ -211,6 +228,7 @@ public enum FastFilesystem {
               ptr,
               &removedBytes,
               &keptRepositories,
+              progress?.counter,
               &rawReason
             )
           }

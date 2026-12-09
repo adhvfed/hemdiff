@@ -248,4 +248,101 @@ final class FastFilesystemTests: XCTestCase {
       XCTAssertTrue(FileManager.default.fileExists(atPath: kept.path), kept.path)
     }
   }
+
+  private func identity(of directory: URL) -> hmd_stat {
+    let fd = hmd_open_directory(directory.path)
+    XCTAssertGreaterThanOrEqual(fd, 0)
+    var info = hmd_stat()
+    XCTAssertEqual(hmd_stat_fd(fd, &info), 0)
+    _ = hmd_close(fd)
+    return info
+  }
+
+  func testRemoveTreeDeletesFoldersTheOwnerCannotWriteTo() throws {
+    let root = try makeTempDir()
+    defer {
+      // Restore access so a failing test still cleans up after itself.
+      if let walker = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) {
+        for case let url as URL in walker {
+          try? FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        }
+      }
+      try? FileManager.default.removeItem(at: root)
+    }
+    // The Go module cache stores every package as a read-only tree.
+    let target = root.appendingPathComponent("build", isDirectory: true)
+    let package = target.appendingPathComponent("pkg/mod/example@v1/internal", isDirectory: true)
+    try FileManager.default.createDirectory(at: package, withIntermediateDirectories: true)
+    try Data(repeating: 1, count: 4096).write(to: package.appendingPathComponent("lib.go"))
+    try Data(repeating: 2, count: 4096).write(to: target.appendingPathComponent("pkg/mod/go.sum"))
+    for path in ["pkg/mod/example@v1/internal/lib.go", "pkg/mod/example@v1/internal",
+                 "pkg/mod/example@v1", "pkg/mod", "pkg"] {
+      let url = target.appendingPathComponent(path)
+      let isFile = path.hasSuffix(".go")
+      try FileManager.default.setAttributes(
+        [.posixPermissions: isFile ? 0o444 : 0o555], ofItemAtPath: url.path)
+    }
+    try FileManager.default.setAttributes([.posixPermissions: 0o555], ofItemAtPath: target.path)
+
+    let info = identity(of: target)
+    try FastFilesystem.verifyRemovableTree(
+      atPath: target.path, expectedDevice: info.device, expectedMountID: info.mount_id,
+      expectedInode: info.inode, maxThreads: 4)
+    let removal = try FastFilesystem.removeTree(
+      parentPath: root.path, name: "build", expectedDevice: info.device,
+      expectedMountID: info.mount_id, expectedInode: info.inode, maxThreads: 4)
+
+    XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+    XCTAssertGreaterThan(removal.removedBytes, 0)
+  }
+
+  func testRemoveTreeReportsBytesWhileItRuns() throws {
+    let root = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let target = root.appendingPathComponent("target", isDirectory: true)
+    for folder in 0..<6 {
+      let directory = target.appendingPathComponent("deps-\(folder)", isDirectory: true)
+      try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+      for file in 0..<20 {
+        try Data(repeating: 7, count: 16_384).write(to: directory.appendingPathComponent("\(file).o"))
+      }
+    }
+    try Data(repeating: 9, count: 8192).write(to: target.appendingPathComponent("top.bin"))
+
+    let info = identity(of: target)
+    let progress = FastFilesystem.RemovalProgress()
+    XCTAssertEqual(progress.removedBytes, 0)
+    let removal = try FastFilesystem.removeTree(
+      parentPath: root.path, name: "target", expectedDevice: info.device,
+      expectedMountID: info.mount_id, expectedInode: info.inode, maxThreads: 4,
+      progress: progress)
+
+    XCTAssertGreaterThanOrEqual(removal.removedBytes, Int64(6 * 20 * 16_384 + 8192))
+    XCTAssertEqual(progress.removedBytes, removal.removedBytes)
+  }
+
+  #if canImport(Darwin)
+  func testRemoveTreeNamesAPermissionProblem() throws {
+    let root = try makeTempDir()
+    let target = root.appendingPathComponent("target", isDirectory: true)
+    let locked = target.appendingPathComponent("locked.bin")
+    defer {
+      _ = chflags(locked.path, 0)
+      try? FileManager.default.removeItem(at: root)
+    }
+    try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+    try Data(repeating: 3, count: 1024).write(to: locked)
+    // The user-immutable flag is what Finder's "Locked" checkbox sets.
+    XCTAssertEqual(chflags(locked.path, UInt32(UF_IMMUTABLE)), 0)
+
+    let info = identity(of: target)
+    XCTAssertThrowsError(try FastFilesystem.removeTree(
+      parentPath: root.path, name: "target", expectedDevice: info.device,
+      expectedMountID: info.mount_id, expectedInode: info.inode, maxThreads: 2)
+    ) { error in
+      XCTAssertEqual(error as? FastFilesystem.RemovalFailureReason, .permissionDenied)
+    }
+    XCTAssertTrue(FileManager.default.fileExists(atPath: locked.path))
+  }
+  #endif
 }
