@@ -66,7 +66,8 @@ marker preservation checked independently. Cleanup tests use disposable
 fixtures; there is no need to delete real projects' build output to validate a
 release.
 
-Inspect the packaged app's Storage, Cleanup, Files, and Scan Locations screens.
+Inspect the packaged app's Clean Up, Large Files and Trash screens and its
+Settings window.
 Open and cancel a cleanup review, check the menu-bar panel, and close and reopen
 the main window. Check first-run setup on a clean macOS user account before
 public release. A universal build includes Intel code, but running on Apple

@@ -25,8 +25,8 @@ struct DiskSiftApp: App {
                 Button(model.isScanning ? "Stop Scan" : "Scan Again") {
                     model.isScanning ? model.cancelScan() : model.startScan()
                 }
-                .keyboardShortcut("r", modifiers: [.command, .shift])
-                .disabled(!model.isScanning && model.isCleanupBlocked)
+                .keyboardShortcut("r", modifiers: .command)
+                .disabled(!model.isScanning && (model.isCleanupBlocked || model.isReviewingDeletion))
             }
         }
 

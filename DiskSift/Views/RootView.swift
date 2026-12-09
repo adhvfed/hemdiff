@@ -101,8 +101,8 @@ private struct ScanStatus: View {
             }
             .buttonStyle(.plain).foregroundStyle(.secondary)
             .disabled(!model.isScanning && (model.isCleanupBlocked || model.isReviewingDeletion))
-            .help(model.isScanning ? "Stop the scan" : "Scan again")
-            .keyboardShortcut("r", modifiers: .command)
+            .help(model.isScanning ? "Stop the scan" : "Scan again (⌘R)")
+            .accessibilityLabel(model.isScanning ? "Stop the scan" : "Scan again")
             SettingsLink {
                 Image(systemName: "gearshape")
                     .font(.system(size: 12, weight: .semibold))
@@ -110,6 +110,7 @@ private struct ScanStatus: View {
             }
             .buttonStyle(.plain).foregroundStyle(.secondary)
             .help("Settings and scan locations")
+            .accessibilityLabel("Settings")
         }
         .padding(.horizontal, 14).padding(.vertical, 10)
         .overlay(alignment: .top) { Divider() }

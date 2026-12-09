@@ -183,7 +183,7 @@ struct DiskHeader: View {
         case .fine: ""
         }
         if freeable > 0 {
-            return prefix + "\(ByteText.compact(freeable)) can be deleted and comes back when you build."
+            return prefix + "\(ByteText.compact(freeable)) can be deleted without losing work."
         }
         if model.isScanning || model.isInspectingWorktrees {
             return prefix + "Looking for things you can delete…"

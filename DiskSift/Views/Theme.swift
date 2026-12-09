@@ -161,21 +161,6 @@ struct ReviewEmptyState: View {
     }
 }
 
-/// The page title used at the top of every section of the main window.
-struct PageTitle: View {
-    let title: String
-    var detail: String?
-
-    var body: some View {
-        HStack(alignment: .firstTextBaseline, spacing: 10) {
-            Text(title).font(.system(size: 24, weight: .bold, design: .rounded)).tracking(-0.4)
-            if let detail {
-                Text(detail).font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
-            }
-        }
-    }
-}
-
 /// The name and its expansion belong together wherever the brand is shown.
 enum HemdiffBrand {
     static let tagline = "Help, my disk is f*cking full."

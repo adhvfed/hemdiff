@@ -2,10 +2,10 @@
 
 **Help, my disk is f\*cking full.**
 
-Hemdiff is a macOS app that finds the build output eating your disk and deletes
-it safely. It knows the folders that developer tools regenerate on the next
-build, checks that each one really belongs to a project, and asks before it
-removes anything. A `hemdiff` command line tool and an MCP server share the same
+Hemdiff is a macOS app that finds the build output, tool caches and finished
+Git worktrees eating your disk and deletes them safely. It knows the folders
+that developer tools regenerate on the next build, checks that each one really
+belongs to a project, and asks before it removes anything. A `hemdiff` command line tool and an MCP server share the same
 rules, so a coding agent can clean a remote Linux box with the same safety net.
 
 ## What it cleans
@@ -35,44 +35,59 @@ offered on its own, never the cache folder itself, and only when it is at least
 | --- | --- |
 | Xcode device support | `Library/Developer/Xcode/iOS DeviceSupport` (and watchOS, tvOS, visionOS) |
 | Simulator caches | `Library/Developer/CoreSimulator/Caches` |
-| App and tool caches | `Library/Caches`, `.cache` |
-| Cargo | `.cargo/registry/cache`, `.cargo/registry/src`, `.cargo/git/db`, `.cargo/git/checkouts` |
+| App and tool caches | `Library/Caches` (not the `com.apple.*` folders), `.cache` |
+| Cargo | `.cargo/registry/cache`, `.cargo/registry/src`, `.cargo/git/db` |
+| Go | `go/pkg/mod` |
 | npm, Bun, Yarn | `.npm/_cacache`, `.npm/_npx`, `.npm/_logs`, `.bun/install/cache`, `.yarn/berry/cache` |
 | pnpm | each store in `Library/pnpm/store` |
 | Gradle | `.gradle/caches`, `.gradle/wrapper/dists` |
 
 Terraform state, backend metadata and lockfiles are kept. Folders with custom
-names such as `cache` or `dist` are never offered automatically. Build folders
-inside the Go module cache (`go/pkg/mod`) are downloaded dependencies and are
-never offered.
+names such as `cache` or `dist` are never offered automatically. The Go module
+cache is offered as one folder. Build folders inside it are downloaded
+dependencies and are never offered on their own. `.cargo/git/checkouts` is not
+offered, because every folder in it is a Git checkout and Hemdiff keeps those.
 
-Cleanup reviews the cached list inline, then checks the folder identity, project
-marker, Git index, and subtree safety before deleting, without keeping an
-in-memory inventory of every file. Links are never followed, and nested
-repositories and mount points are protected. Stop running builds and dev servers
-first. Deletion is permanent; failures are reported and other selected folders
-can still be cleaned.
+Some folders in `Library/Caches` are protected by macOS. When a cache folder
+does not open within two seconds, the scan skips it and goes on.
+
+### Git worktrees
+
+Hemdiff lists the linked worktrees of the repositories it finds, with their
+size. A worktree is offered for removal only when it has no uncommitted
+changes, every commit is in the default branch or on a remote, it is not
+locked, and nothing in it was written in the last two days. Every other
+worktree is shown with the reason it stays. Removal runs `git worktree remove`
+without `--force`, after a fresh check, so Git has the last word.
+
+### Deleting
+
+Check folders in the **Clean Up** list and press **Free Space…**. The bar at the bottom
+shows the exact folders first. Before it deletes anything, Hemdiff checks the
+folder identity, project marker, Git index and subtree safety again. Links are
+never followed, and Git repositories and mount points found inside a folder are
+kept. While a cleanup runs you see the freed bytes and the current folder, and
+**Stop** ends it after the current folder. When it is done, the bar shows how
+much was freed and lists every folder that failed with the reason. Stop running
+builds and dev servers first. Deletion is permanent.
 
 ## Finding projects
 
 On first launch Hemdiff looks for likely workspaces in your home folder and lets
 you tick the ones to scan. Nothing is scanned until you say so, and nothing is
-ever deleted automatically. **Find Projects…** in Scan Locations repeats the
+ever deleted automatically. **Find Projects** in **Settings → Scan Locations** repeats the
 search later. Details on how the search picks folders are in
 [docs/workspace-discovery.md](docs/workspace-discovery.md).
 
-Git worktrees are followed from the repositories Hemdiff finds. Each checkout's
-build output is listed on its own, and cleanup only ever touches the output
-folder, never the checkout or the `.git` data.
+Scans run at low priority and are cached between launches. When you open
+Hemdiff and the list is older than 15 minutes, it scans again by itself. The
+old list stays usable while it scans, and you can start a cleanup without
+waiting. **Scan Again** (Command-R) starts a scan by hand. Free space refreshes
+without a scan. Trash is measured only when you open its view.
 
-Scans run at low priority and are cached between launches. After the first scan,
-use **Scan Now** when you want updated results; stale results remain available for
-cleanup. Disk capacity refreshes without a scan. Trash is measured only when you
-open its view, and the saved file index is maintained when you open Files.
+## Large Files and Trash
 
-## Files and Trash
-
-The **Files** view sorts everything in your scan locations into categories:
+The **Large Files** view sorts everything in your scan locations into categories:
 video, audio, images, documents, archives, disk images, virtual machines, AI
 models, databases, code, applications, logs and other. Filter by name, sort by
 size or date, tick files across pages, and press Command-Y to preview one.
@@ -85,11 +100,11 @@ Access before the app can read Trash.
 
 ## Menu bar
 
-The menu bar item shows **Scan Now**, **Clean Build Output…** and the five
-projects with the most build output. Each project has a cleanup action that
-confirms its folders inside the menu-bar panel, without opening another window.
-**View → Show Menu Bar Icon** brings
-the item back if you hid it.
+The menu bar panel shows the free space, a **Free …** button for everything
+Hemdiff found, and the five largest projects. Each one is confirmed and deleted
+inside the panel, without opening another window. In **Settings → General** you
+can show the free space next to the icon, always or only when the disk is
+getting full. **View → Show Menu Bar Icon** brings the item back if you hid it.
 
 ## Command line and MCP
 
