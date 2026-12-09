@@ -178,10 +178,17 @@ public struct ReclaimResult: Sendable {
     public let reclaimedIDs: Set<Artifact.ID>
     public let reclaimedBytes: Int64
     public let failures: [String: String]
+    /// Repositories found inside the cleaned folders. Each was left in place, so a
+    /// folder that held one still exists.
+    public let keptRepositories: Int
 
-    public init(reclaimedIDs: Set<Artifact.ID>, reclaimedBytes: Int64, failures: [String: String]) {
+    public init(
+        reclaimedIDs: Set<Artifact.ID>, reclaimedBytes: Int64, failures: [String: String],
+        keptRepositories: Int = 0
+    ) {
         self.reclaimedIDs = reclaimedIDs
         self.reclaimedBytes = reclaimedBytes
         self.failures = failures
+        self.keptRepositories = keptRepositories
     }
 }

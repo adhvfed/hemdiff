@@ -337,14 +337,15 @@ struct ArtifactFilesystem {
 
   /// Fast interactive override backed by multi-threaded C `getattrlistbulk(2)` preflight and
   /// parallel `openat(O_NOFOLLOW)` + `unlinkat` deletion.
-  /// Enforces the same safety guarantees as `removeActive` (no symlink following, no mount
-  /// crossing, refuses nested `.git`/`.hg`/`.svn` before unlinking anything, refuses special
-  /// files, depth > 256, or a replaced root) without allocating a Swift dictionary for every file.
+  /// Never follows symlinks or crosses mounts, and refuses special files, depth > 256 or a
+  /// replaced root, without allocating a Swift dictionary for every file.
+  /// A repository inside the build output (a Git worktree, a cloned test suite) is kept whole
+  /// and everything around it is removed, so one checkout cannot block the whole cleanup.
   static func removeActiveFast(
     _ artifact: Artifact,
     stamp: ArtifactStamp,
     cancelled: () -> Bool
-  ) throws -> Int64 {
+  ) throws -> FastFilesystem.TreeRemoval {
     guard let expected = stamp.nodes[""] else {
       throw AgentServiceError.refused("Artifact replaced before deletion")
     }
@@ -356,7 +357,7 @@ struct ArtifactFilesystem {
       case .replaced:
         return AgentServiceError.refused("Artifact replaced \(phase)")
       case .nestedVCS:
-        return AgentServiceError.refused("Nested version-control data cannot be cleaned")
+        return AgentServiceError.refused("This folder is a repository, so it is not build output")
       case .mountOrSpecial:
         return AgentServiceError.refused("Mounts and special files cannot be cleaned")
       case .tooDeep:

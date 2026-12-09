@@ -90,6 +90,7 @@ int hmd_remove_tree(const char *parent_path,
                     int max_threads,
                     int (*cancelled)(void *), void *context,
                     int64_t *out_bytes,
+                    int *out_kept_repositories,
                     int *out_reason);
 uint32_t hmd_uid(void);
 int hmd_pid(void);

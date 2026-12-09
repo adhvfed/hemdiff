@@ -106,11 +106,11 @@ final class FastFilesystemTests: XCTestCase {
     let preserved = outside.appendingPathComponent("keep.txt")
     try Data("safe".utf8).write(to: preserved)
 
-    // 1. Nested .git must be refused BEFORE any file is unlinked.
+    // 1. A root that is itself a repository must be refused BEFORE any file is unlinked.
     let vcsTree = root.appendingPathComponent("with-git", isDirectory: true)
-    let nestedGit = vcsTree.appendingPathComponent("sub/.git", isDirectory: true)
+    let rootGit = vcsTree.appendingPathComponent(".git", isDirectory: true)
     let siblingFile = vcsTree.appendingPathComponent("a/file.txt")
-    try FileManager.default.createDirectory(at: nestedGit, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(at: rootGit, withIntermediateDirectories: true)
     try FileManager.default.createDirectory(at: siblingFile.deletingLastPathComponent(), withIntermediateDirectories: true)
     try Data("hello".utf8).write(to: siblingFile)
 
@@ -123,6 +123,18 @@ final class FastFilesystemTests: XCTestCase {
     XCTAssertThrowsError(
       try FastFilesystem.verifyRemovableTree(
         atPath: vcsTree.path,
+        expectedDevice: vcsStat.device,
+        expectedMountID: vcsStat.mount_id,
+        expectedInode: vcsStat.inode,
+        maxThreads: 4
+      )
+    ) { error in
+      XCTAssertEqual(error as? FastFilesystem.RemovalFailureReason, .nestedVCS)
+    }
+    XCTAssertThrowsError(
+      try FastFilesystem.removeTree(
+        parentPath: root.path,
+        name: vcsTree.lastPathComponent,
         expectedDevice: vcsStat.device,
         expectedMountID: vcsStat.mount_id,
         expectedInode: vcsStat.inode,
@@ -184,8 +196,56 @@ final class FastFilesystemTests: XCTestCase {
       expectedInode: cleanStat.inode,
       maxThreads: 4
     )
-    XCTAssertGreaterThan(removedBytes, 0)
+    XCTAssertGreaterThan(removedBytes.removedBytes, 0)
+    XCTAssertEqual(removedBytes.keptRepositories, 0)
     XCTAssertFalse(FileManager.default.fileExists(atPath: cleanTree.path))
     XCTAssertTrue(FileManager.default.fileExists(atPath: preserved.path))
+  }
+
+  func testRemoveTreeKeepsRepositoriesInsideBuildOutput() throws {
+    let root = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let target = root.appendingPathComponent("target", isDirectory: true)
+    func write(_ relative: String) throws -> URL {
+      let url = target.appendingPathComponent(relative)
+      try FileManager.default.createDirectory(
+        at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+      try Data(repeating: 7, count: 4_096).write(to: url)
+      return url
+    }
+    // Build output next to the repositories, at the top and deeper down.
+    let object = try write("release/deps/lib.rlib")
+    let nestedObject = try write("checkouts/cache/index.bin")
+    // A Git worktree has a `.git` file. Its own files sort before and after `.git`.
+    let worktreeSource = try write("wt-selectors/Cargo.toml")
+    let worktreeLateFile = try write("wt-selectors/src/main.rs")
+    let worktreeGitFile = try write("wt-selectors/.git")
+    // A clone has a `.git` folder, here two levels down.
+    let cloneSource = try write("checkouts/wpt-full/README.md")
+    let cloneHead = try write("checkouts/wpt-full/.git/HEAD")
+
+    let fd = hmd_open_directory(target.path)
+    XCTAssertGreaterThanOrEqual(fd, 0)
+    var info = hmd_stat()
+    XCTAssertEqual(hmd_stat_fd(fd, &info), 0)
+    _ = hmd_close(fd)
+
+    try FastFilesystem.verifyRemovableTree(
+      atPath: target.path, expectedDevice: info.device, expectedMountID: info.mount_id,
+      expectedInode: info.inode, maxThreads: 4)
+    let removal = try FastFilesystem.removeTree(
+      parentPath: root.path, name: "target", expectedDevice: info.device,
+      expectedMountID: info.mount_id, expectedInode: info.inode, maxThreads: 4)
+
+    XCTAssertEqual(removal.keptRepositories, 2)
+    XCTAssertGreaterThan(removal.removedBytes, 0)
+    for removed in [object, nestedObject] {
+      XCTAssertFalse(FileManager.default.fileExists(atPath: removed.path), removed.path)
+    }
+    XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent("release").path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: target.appendingPathComponent("checkouts/cache").path))
+    for kept in [worktreeSource, worktreeLateFile, worktreeGitFile, cloneSource, cloneHead] {
+      XCTAssertTrue(FileManager.default.fileExists(atPath: kept.path), kept.path)
+    }
   }
 }

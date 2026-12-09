@@ -184,7 +184,7 @@ final class InteractiveCleanupTests: XCTestCase {
     XCTAssertFalse(service.execute(plan).failures.isEmpty)
     XCTAssertTrue(FileManager.default.fileExists(atPath: artifact.path))
   }
-  func testStreamingCleanupPreservesNestedRepositoryAndContinuesOtherFolders() throws {
+  func testStreamingCleanupKeepsNestedRepositoryAndDeletesAroundIt() throws {
     let (home, artifact) = try fixture()
     defer { try? FileManager.default.removeItem(at: home) }
     let nested = artifact.url.appendingPathComponent("nested")
@@ -204,8 +204,10 @@ final class InteractiveCleanupTests: XCTestCase {
       coordinationDirectory: home.appendingPathComponent("coordination"))
     let plan = try service.prepare([artifact, other], allowingActiveOutput: true)
     let result = service.execute(plan)
-    XCTAssertEqual(result.reclaimedIDs, [other.id])
-    XCTAssertNotNil(result.failures[artifact.id])
+    XCTAssertEqual(result.reclaimedIDs, [artifact.id, other.id])
+    XCTAssertTrue(result.failures.isEmpty)
+    XCTAssertEqual(result.keptRepositories, 1)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: artifact.url.appendingPathComponent("output").path))
     XCTAssertEqual(try String(contentsOf: source, encoding: .utf8), "source")
     XCTAssertTrue(FileManager.default.fileExists(atPath: nested.appendingPathComponent(".git").path))
     XCTAssertFalse(FileManager.default.fileExists(atPath: other.path))

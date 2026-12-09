@@ -145,6 +145,7 @@ public struct InteractiveCleanup: Sendable {
     var removed = Set<String>()
     var bytes: Int64 = 0
     var failures: [String: String] = [:]
+    var keptRepositories = 0
     do {
       try CleanupExecutionLock.withLock(at: coordinationDirectory) {
         guard plan.serviceID == serviceID, Date() < plan.expiresAt else {
@@ -174,9 +175,10 @@ public struct InteractiveCleanup: Sendable {
               guard Date() < plan.expiresAt else {
                 throw AgentServiceError.refused("Cleanup review expired. Review the folders again.")
               }
-              let removedBytes = try ArtifactFilesystem.removeActiveFast(
+              let removal = try ArtifactFilesystem.removeActiveFast(
                 artifact, stamp: current, cancelled: cancelled)
-              bytes = bytes.addingClamped(removedBytes)
+              bytes = bytes.addingClamped(removal.removedBytes)
+              keptRepositories += removal.keptRepositories
               removed.insert(artifact.id)
             } catch is CancellationError {
               throw CancellationError()
@@ -225,6 +227,8 @@ public struct InteractiveCleanup: Sendable {
           : error.localizedDescription
       }
     }
-    return .init(reclaimedIDs: removed, reclaimedBytes: bytes, failures: failures)
+    return .init(
+      reclaimedIDs: removed, reclaimedBytes: bytes, failures: failures,
+      keptRepositories: keptRepositories)
   }
 }

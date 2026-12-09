@@ -1386,8 +1386,16 @@ static inline void verify_fail(hmd_verify_state *st, int reason) {
                                 0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
 }
 
+static void job_vec_truncate(hmd_job_vec *vec, size_t count) {
+    while (vec->count > count) free(vec->items[--vec->count].path);
+}
+
+// A directory below the root that holds `.git`/`.hg`/`.svn` is a repository. It is kept
+// whole: the walk does not enter it, and `hmd_remove_tree` leaves it in place.
+// The root itself is refused, because removing around it would empty a repository.
 static int verify_dir_posix(hmd_verify_state *st, int fd, const char *dir_path, size_t dir_len,
                             int depth, hmd_job_vec *subdirs) {
+    size_t first_subdir = subdirs->count;
     DIR *dir = fdopendir(fd);
     if (!dir) {
         close(fd);
@@ -1402,7 +1410,8 @@ static int verify_dir_posix(hmd_verify_state *st, int fd, const char *dir_path, 
         const char *name = de->d_name;
         if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
         if (is_vcs_name(name)) {
-            verify_fail(st, HMD_REMOVE_NESTED_VCS);
+            if (depth == 0) verify_fail(st, HMD_REMOVE_NESTED_VCS);
+            else job_vec_truncate(subdirs, first_subdir);
             break;
         }
         hmd_stat info;
@@ -1465,6 +1474,8 @@ static void verify_one_dir(hmd_verify_state *st, const hmd_dir_job *job, hmd_job
 
     char buf[65536];
     int used_fallback = 0;
+    int is_repository = 0;
+    size_t first_subdir = subdirs->count;
     for (;;) {
         if (verify_get_stop(st) != HMD_REMOVE_OK) break;
         int retcount = getattrlistbulk(fd, &al, buf, sizeof(buf), 0);
@@ -1526,7 +1537,12 @@ static void verify_one_dir(hmd_verify_state *st, const hmd_dir_job *job, hmd_job
             if (!name || name_len == 0) continue;
             if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
             if (is_vcs_name(name)) {
-                verify_fail(st, HMD_REMOVE_NESTED_VCS);
+                if (job->depth == 0) {
+                    verify_fail(st, HMD_REMOVE_NESTED_VCS);
+                } else {
+                    job_vec_truncate(subdirs, first_subdir);
+                    is_repository = 1;
+                }
                 break;
             }
 
@@ -1574,7 +1590,7 @@ static void verify_one_dir(hmd_verify_state *st, const hmd_dir_job *job, hmd_job
                 }
             }
         }
-        if (verify_get_stop(st) != HMD_REMOVE_OK) break;
+        if (is_repository || verify_get_stop(st) != HMD_REMOVE_OK) break;
     }
     if (!used_fallback) close(fd);
 #else
@@ -1747,6 +1763,7 @@ typedef struct {
     size_t next_idx;
     pthread_mutex_t lock;
     int64_t total_bytes;
+    int kept_repositories;
     int stop_reason;
 } hmd_remove_state;
 
@@ -1773,7 +1790,10 @@ static inline int64_t hmd_stat_alloc_bytes(const hmd_stat *info) {
     return (int64_t)(info->blocks > cap ? cap : info->blocks) * 512LL;
 }
 
+// Returns 0 when the directory is now empty, 1 when it still holds a kept repository
+// (so the caller must leave it in place), and -1 on failure.
 static int remove_dir_recursive(hmd_remove_state *st, int dirfd_val, int depth, int64_t *out_bytes) {
+    *out_bytes = 0;
     if (remove_get_stop(st) != HMD_REMOVE_OK) return -1;
     if (depth > HMD_MEASURE_MAX_DEPTH) {
         remove_fail(st, HMD_REMOVE_TOO_DEEP);
@@ -1792,7 +1812,18 @@ static int remove_dir_recursive(hmd_remove_state *st, int dirfd_val, int depth, 
     }
 
     int64_t removed = 0;
+    int kept = 0;
     struct dirent *de;
+    // Read every name before the first unlink, so a repository is kept whole
+    // even when `.git` sorts after its other entries.
+    while ((de = readdir(dir)) != NULL) {
+        if (is_vcs_name(de->d_name)) {
+            closedir(dir);
+            __atomic_add_fetch(&st->kept_repositories, 1, __ATOMIC_RELAXED);
+            return 1;
+        }
+    }
+    rewinddir(dir);
     unsigned int tick = 0;
     while ((de = readdir(dir)) != NULL) {
         if ((++tick & 127u) == 0 && remove_get_stop(st) != HMD_REMOVE_OK) break;
@@ -1834,8 +1865,12 @@ static int remove_dir_recursive(hmd_remove_state *st, int dirfd_val, int depth, 
             int64_t child_bytes = 0;
             int rc = remove_dir_recursive(st, child_fd, depth + 1, &child_bytes);
             close(child_fd);
-            if (rc != 0) break;
+            if (rc < 0) break;
             removed = add_clamped_i64(removed, child_bytes);
+            if (rc > 0) {
+                kept = 1;
+                continue;
+            }
             if (unlinkat(dirfd_val, name, AT_REMOVEDIR) != 0) {
                 remove_fail(st, HMD_REMOVE_IO_ERROR);
                 break;
@@ -1851,7 +1886,8 @@ static int remove_dir_recursive(hmd_remove_state *st, int dirfd_val, int depth, 
     }
     closedir(dir);
     *out_bytes = removed;
-    return remove_get_stop(st) == HMD_REMOVE_OK ? 0 : -1;
+    if (remove_get_stop(st) != HMD_REMOVE_OK) return -1;
+    return kept;
 }
 
 static void *remove_worker(void *arg) {
@@ -1888,8 +1924,9 @@ static void *remove_worker(void *arg) {
         int64_t sub_bytes = 0;
         int rc = remove_dir_recursive(st, child_fd, 1, &sub_bytes);
         close(child_fd);
-        if (rc != 0) break;
+        if (rc < 0) break;
         worker_bytes = add_clamped_i64(worker_bytes, sub_bytes);
+        if (rc > 0) continue;
         if (unlinkat(st->root_fd, name, AT_REMOVEDIR) != 0) {
             remove_fail(st, HMD_REMOVE_IO_ERROR);
             break;
@@ -1931,8 +1968,10 @@ int hmd_remove_tree(const char *parent_path,
                     int max_threads,
                     int (*cancelled)(void *), void *context,
                     int64_t *out_bytes,
+                    int *out_kept_repositories,
                     int *out_reason) {
     if (out_bytes) *out_bytes = 0;
+    if (out_kept_repositories) *out_kept_repositories = 0;
     if (out_reason) *out_reason = HMD_REMOVE_OK;
     if (!parent_path || !name || !name[0]) {
         if (out_reason) *out_reason = HMD_REMOVE_IO_ERROR;
@@ -2078,14 +2117,14 @@ int hmd_remove_tree(const char *parent_path,
             after_st.device != expected_device ||
             after_st.mount_id != expected_mount_id ||
             after_st.inode != expected_inode ||
-            !dir_is_empty(root_fd)) {
+            (st.kept_repositories == 0 && !dir_is_empty(root_fd))) {
             st.stop_reason = HMD_REMOVE_REPLACED;
         }
     }
 
     close(root_fd);
 
-    if (st.stop_reason == HMD_REMOVE_OK) {
+    if (st.stop_reason == HMD_REMOVE_OK && st.kept_repositories == 0) {
         if (unlinkat(parent_fd, name, AT_REMOVEDIR) != 0) {
             st.stop_reason = HMD_REMOVE_IO_ERROR;
         } else {
@@ -2097,6 +2136,7 @@ int hmd_remove_tree(const char *parent_path,
     pthread_mutex_destroy(&st.lock);
 
     if (out_bytes) *out_bytes = st.total_bytes;
+    if (out_kept_repositories) *out_kept_repositories = st.kept_repositories;
     if (out_reason) *out_reason = st.stop_reason;
     if (st.stop_reason == HMD_REMOVE_CANCELLED) return -2;
     return st.stop_reason == HMD_REMOVE_OK ? 0 : -1;

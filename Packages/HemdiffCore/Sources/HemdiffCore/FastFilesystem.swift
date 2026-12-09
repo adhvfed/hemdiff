@@ -132,9 +132,17 @@ public enum FastFilesystem {
     case cancelled = 6
   }
 
+  /// What `removeTree` did. With `keptRepositories > 0` the tree still exists and holds
+  /// only those repositories and the folders that lead to them.
+  public struct TreeRemoval: Equatable, Sendable {
+    public let removedBytes: Int64
+    public let keptRepositories: Int
+  }
+
   /// Multi-threaded C preflight that walks a directory tree without following symlinks and
-  /// rejects nested VCS folders (`.git`/`.hg`/`.svn`), mount crossings, special files, depth > 256,
-  /// or a replaced root — without retaining per-file metadata in memory.
+  /// rejects mount crossings, special files, depth > 256, a replaced root, or a root that is
+  /// itself a repository (`.git`/`.hg`/`.svn`), without retaining per-file metadata in memory.
+  /// A repository below the root is skipped, because `removeTree` keeps it.
   public static func verifyRemovableTree(
     atPath path: String,
     expectedDevice: UInt64,
@@ -171,7 +179,8 @@ public enum FastFilesystem {
   }
 
   /// Parallel C no-follow tree remover (`openat(O_NOFOLLOW)` + `unlinkat`) that re-verifies root
-  /// identity, mount boundaries, file types, and nested VCS names before every unlink.
+  /// identity, mount boundaries and file types before every unlink. A folder below the root
+  /// that holds `.git`/`.hg`/`.svn` is a repository and is kept whole.
   public static func removeTree(
     parentPath: String,
     name: String,
@@ -180,9 +189,10 @@ public enum FastFilesystem {
     expectedInode: UInt64,
     maxThreads: Int = 4,
     cancelled: () -> Bool = { false }
-  ) throws -> Int64 {
+  ) throws -> TreeRemoval {
     if cancelled() { throw CancellationError() }
     var removedBytes: Int64 = 0
+    var keptRepositories: Int32 = 0
     var rawReason: Int32 = 0
     let status: Int32 = withoutActuallyEscaping(cancelled) { escapingCancel in
       let box = CancellationBox(escapingCancel)
@@ -200,13 +210,16 @@ public enum FastFilesystem {
               fastCancelBridge,
               ptr,
               &removedBytes,
+              &keptRepositories,
               &rawReason
             )
           }
         }
       }
     }
-    if status == 0 { return removedBytes }
+    if status == 0 {
+      return TreeRemoval(removedBytes: removedBytes, keptRepositories: Int(keptRepositories))
+    }
     if status == -2 || rawReason == Int32(HMD_REMOVE_CANCELLED.rawValue) {
       throw CancellationError()
     }

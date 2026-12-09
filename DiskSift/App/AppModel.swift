@@ -308,6 +308,11 @@ final class AppModel: ObservableObject {
             await reconcileRemovedPaths(plan.artifacts.filter { result.reclaimedIDs.contains($0.id) }.map(\.path))
             refreshVolume()
             noticeMessage = "Deleted \(result.reclaimedIDs.count) folder\(result.reclaimedIDs.count == 1 ? "" : "s") (\(ByteText.compact(result.reclaimedBytes)))."
+            if result.keptRepositories > 0 {
+                noticeMessage! += result.keptRepositories == 1
+                    ? " Kept 1 Git repository found inside."
+                    : " Kept \(result.keptRepositories) Git repositories found inside."
+            }
         }
 
         if !result.failures.isEmpty {

@@ -210,6 +210,7 @@ struct ModelMessages: View {
     private func message(_ text: String, icon: String, tint: Color, dismiss: @escaping () -> Void) -> some View {
         HStack(alignment: .top, spacing: 12) {
             Label(text, systemImage: icon).font(.callout).foregroundStyle(tint)
+                .fixedSize(horizontal: false, vertical: true)
             Spacer(minLength: 0)
             Button(action: dismiss) { Image(systemName: "xmark").font(.caption) }
                 .buttonStyle(.plain).help("Dismiss message")
