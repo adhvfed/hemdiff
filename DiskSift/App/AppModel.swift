@@ -826,6 +826,13 @@ final class AppModel: ObservableObject {
         return seeds
     }
 
+    /// The folders an AI tool is given to clean when Hemdiff is first added to one: the scan
+    /// locations, and the folders AI tools create their worktrees in.
+    var agentFolders: [URL] {
+        scanRoots + [".t3/worktrees", ".claude-worktrees", ".codex/worktrees", ".cursor/worktrees"]
+            .map { homeDirectory.appendingPathComponent($0, isDirectory: true) }
+    }
+
     func refreshWorktrees() async {
         guard !isInspectingWorktrees, !isDeleting else { return }
         isInspectingWorktrees = true

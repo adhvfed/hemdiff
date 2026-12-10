@@ -32,8 +32,10 @@ struct SettingsView: View {
                 .tabItem { Label("General", systemImage: "gearshape") }
             LocationsView()
                 .tabItem { Label("Scan Locations", systemImage: "folder") }
+            AIToolsSettings()
+                .tabItem { Label("AI Tools", systemImage: "sparkles") }
         }
-        .frame(width: 620, height: 460)
+        .frame(width: 620, height: 520)
         .tint(DiskSiftTheme.accent)
     }
 }

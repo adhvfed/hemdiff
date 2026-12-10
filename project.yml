@@ -25,6 +25,10 @@ targets:
         basedOnDependencyAnalysis: false
         script: |
           "${SRCROOT}/tools/copy-package-notices.sh" "${BUILD_DIR%/Build/Products}/SourcePackages/checkouts" "${TARGET_BUILD_DIR}/${UNLOCALIZED_RESOURCES_FOLDER_PATH}/ThirdPartyNotices"
+      - name: Include the hemdiff command line tool
+        basedOnDependencyAnalysis: false
+        script: |
+          "${SRCROOT}/tools/embed-agent.sh"
     productName: Hemdiff
     type: application
     platform: macOS

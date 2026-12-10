@@ -58,6 +58,9 @@ def sign_app(app, identity):
             path for path in frameworks.rglob("*")
             if path.suffix in (".framework", ".dylib") and not path.is_symlink()
         ]
+    helpers = app / "Contents/Helpers"
+    if helpers.exists():
+        nested_code += [path for path in helpers.iterdir() if path.is_file() and not path.is_symlink()]
     options = ["--options", "runtime", "--timestamp"] if identity else []
     for path in sorted(nested_code, key=lambda path: len(path.parts), reverse=True) + [app]:
         run("codesign", "--force", "--sign", identity or "-", *options, path)

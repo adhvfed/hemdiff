@@ -14,11 +14,15 @@ Press **Free … Now**. Hemdiff starts to delete at once and asks nothing first.
 The button is at the top of the window and in the menu bar panel, and
 **View → Free Space Now** (⇧⌘⌫) does the same.
 
-- Build output and caches that nothing wrote to for a week are all deleted,
-  largest first.
-- When the disk is still short of room after that, newer folders follow, oldest
-  first. Hemdiff stops as soon as the disk has room again: 20 GB or 10 % of the
-  disk, whichever is larger.
+- Build output and caches that nothing wrote to for a day are deleted, largest
+  first.
+- To change the age, click a column of the age scale at the top of the window,
+  from **10 min** to **30 d**, or **Any**. Each column shows how much there is
+  at that age. With **30 min**, you can clean old build output while agents and
+  builds keep what they are working with.
+- Right before a folder is deleted, Hemdiff reads the newest write inside it.
+  When a build wrote to it after the scan, the folder stays and the result bar
+  says that it is in use.
 - Git worktrees are never part of it, and neither is the cache of an app that
   is open.
 
@@ -115,7 +119,7 @@ ever deleted automatically. **Find Projects** in **Settings → Scan Locations**
 search later. Details on how the search picks folders are in
 [docs/workspace-discovery.md](docs/workspace-discovery.md).
 
-Scans run at low priority and are cached between launches. When you open
+Scans are cached between launches. When you open
 Hemdiff and the list is older than 15 minutes, it scans again by itself. The
 old list stays usable while it scans, and you can start a cleanup without
 waiting. **Scan Again** (Command-R) starts a scan by hand. Free space refreshes
@@ -143,6 +147,27 @@ inside the panel, without opening another window. In **Settings → General** yo
 can show the free space next to the icon, always or only when the disk is
 getting full. **View → Show Menu Bar Icon** brings the item back if you hid it.
 
+## AI tools
+
+A coding agent that runs out of disk space can ask Hemdiff to free some. In
+**Settings → AI Tools**, switch on the tools that get Hemdiff: Claude Code, the
+Claude desktop app, Codex and Cursor. The same tab holds the two limits for
+every AI tool:
+
+- **The folders.** An AI tool sees build output only in the folders listed
+  there, and deletes it only where the switch of the folder is on. When you add
+  the first tool, Hemdiff lists your scan locations and the worktree folders of
+  the AI tools.
+- **The age.** An AI tool deletes only build output that nothing wrote to for
+  this long. It starts at 30 minutes, so one agent cannot delete what another
+  one is building.
+
+An AI tool cannot change either limit. With Hemdiff added, it has three new
+tools: `disk_space` shows how full the disk is, `reclaimable_space` shows how
+much build output there is at each age and which part of the disk that is, and
+`reclaim_space` deletes what is older than an age. The app does not have to run
+for this. The AI tool starts `Hemdiff.app/Contents/Helpers/hemdiff mcp` itself.
+
 ## Command line and MCP
 
 The `hemdiff` executable runs on macOS and as a static Linux x86-64 binary with
@@ -151,10 +176,20 @@ prepares an exact cleanup plan, executes it, and writes a receipt. Roots are
 read-only until you grant cleanup for specific artifact kinds. The MCP server
 exposes the same operations over stdio and cannot change roots or grants.
 
+When a coding agent runs out of disk space, it can fix that in one or two calls.
+It asks how full the disk is, and then deletes permitted build output that
+nothing wrote to for a while, such as 30 minutes. A folder that another agent is
+building in has recent writes, so it stays. You can set a minimum age that no
+agent can go below.
+
 ```sh
 tools/build-agent.sh
 build/agent/hemdiff roots add /absolute/path/to/Projects
 build/agent/hemdiff inventory
+build/agent/hemdiff space
+build/agent/hemdiff reclaimable
+build/agent/hemdiff reclaim --older-than 30m --dry-run
+build/agent/hemdiff policy minimum-age 30m
 ```
 
 Setup, SSH use, the tool list and the safety limits are in
