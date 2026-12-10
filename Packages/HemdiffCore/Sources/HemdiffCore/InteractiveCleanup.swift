@@ -227,7 +227,7 @@ public struct InteractiveCleanup: Sendable {
   /// answer from Git is reused. For every other folder Git is asked again.
   ///
   /// With `minimumAge`, a folder that something wrote to more recently is left alone and
-  /// reported as a failure with that reason. Every entry of the folder is read to find
+  /// reported in `leftInUse`. Every entry of the folder is read to find
   /// out, unless `writeChecks` holds a check of it that is a few seconds old.
   public func deleteNow(
     _ artifacts: [Artifact], untracked: [Artifact.ID: GitIndexStamp] = [:],
@@ -239,6 +239,7 @@ public struct InteractiveCleanup: Sendable {
     var removed = Set<String>()
     var bytes: Int64 = 0
     var failures: [String: String] = [:]
+    var leftInUse: [Artifact.ID: Date] = [:]
     var keptRepositories = 0
     var keptSpecialFiles = 0
     do {
@@ -276,6 +277,9 @@ public struct InteractiveCleanup: Sendable {
             progress?.removed(artifact)
           } catch is CancellationError {
             throw CancellationError()
+          } catch let inUse as RecentlyWritten {
+            leftInUse[artifact.id] = inUse.writtenAt
+            progress?.failed(artifact, inUse.localizedDescription)
           } catch {
             failures[artifact.id] = error.localizedDescription
             progress?.failed(artifact, error.localizedDescription)
@@ -285,13 +289,13 @@ public struct InteractiveCleanup: Sendable {
     } catch is CancellationError {
       // Folders that were not reached stay as they are. They are not failures.
     } catch {
-      for artifact in artifacts where !removed.contains(artifact.id) {
+      for artifact in artifacts where !removed.contains(artifact.id) && leftInUse[artifact.id] == nil {
         failures[artifact.id] = error.localizedDescription
       }
     }
     return .init(
       reclaimedIDs: removed, reclaimedBytes: bytes, failures: failures,
-      keptRepositories: keptRepositories, keptSpecialFiles: keptSpecialFiles)
+      keptRepositories: keptRepositories, keptSpecialFiles: keptSpecialFiles, leftInUse: leftInUse)
   }
 
   private static func isGone(_ path: String) -> Bool {

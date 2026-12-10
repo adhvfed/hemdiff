@@ -17,79 +17,87 @@ final class ImmediateCleanupTests: XCTestCase {
             fileIdentity: ArtifactFileIdentity(volume: 1, file: UInt64(abs(name.hashValue))))
     }
 
-    private func disk(freeGigabytes: Int64, totalGigabytes: Int64 = 500) -> VolumeSnapshot {
-        VolumeSnapshot(name: "Disk", totalBytes: totalGigabytes * gigabyte,
-                       availableBytes: freeGigabytes * gigabyte, measuredAt: now)
+    private let hour: TimeInterval = 60 * 60
+
+    func testFoldersOlderThanTheMinimumAgeAreDeletedLargestFirst() {
+        let small = folder("a/target", gigabytes: 2, usedDaysAgo: 30)
+        let large = folder("b/target", gigabytes: 9, usedDaysAgo: 2)
+        let today = folder("c/target", gigabytes: 50, usedDaysAgo: 0.5)
+        let plan = ImmediateCleanup(artifacts: [small, today, large], minimumAge: 24 * hour, now: now)
+        XCTAssertEqual(plan.folders, [large, small])
+        XCTAssertEqual(plan.expectedBytes, 11 * gigabyte)
+        XCTAssertFalse(plan.isEmpty)
     }
 
-    func testFoldersNotUsedForAWeekAreAllDeletedLargestFirst() {
-        let small = folder("small/target", gigabytes: 2, usedDaysAgo: 40)
-        let large = folder("large/target", gigabytes: 30, usedDaysAgo: 8)
-        let plan = ImmediateCleanup(artifacts: [small, large], volume: disk(freeGigabytes: 200), now: now)
-        XCTAssertEqual(plan.expected, [large, small])
-        XCTAssertEqual(plan.expectedBytes, 32 * gigabyte)
-        XCTAssertFalse(plan.includesRecent)
+    func testAYoungerMinimumAgeDeletesMoreAndNeverWhatIsNewerThanIt() {
+        let halfHour = folder("a/target", gigabytes: 3, usedDaysAgo: 0.5 / 24)
+        let fiveMinutes = folder("b/target", gigabytes: 7, usedDaysAgo: 5.0 / (24 * 60))
+        XCTAssertEqual(
+            ImmediateCleanup(artifacts: [halfHour, fiveMinutes], minimumAge: 10 * 60, now: now).folders, [halfHour])
+        XCTAssertTrue(
+            ImmediateCleanup(artifacts: [halfHour, fiveMinutes], minimumAge: hour, now: now).isEmpty)
     }
 
-    func testNewerFoldersStayWhenTheDiskHasRoom() {
-        let old = folder("old/target", gigabytes: 5, usedDaysAgo: 30)
-        let today = folder("today/target", gigabytes: 40, usedDaysAgo: 0.1)
-        let plan = ImmediateCleanup(artifacts: [today, old], volume: disk(freeGigabytes: 200), now: now)
-        XCTAssertEqual(plan.expected, [old])
-        XCTAssertFalse(plan.shouldDelete(today, removedBytes: 5 * gigabyte))
+    func testAnyAgeDeletesEverythingAlsoAFolderWithoutADate() {
+        let unknown = folder("a/target", gigabytes: 1, usedDaysAgo: nil)
+        let now = folder("b/target", gigabytes: 2, usedDaysAgo: 0)
+        XCTAssertEqual(ImmediateCleanup(artifacts: [unknown, now], minimumAge: 0, now: self.now).folders, [now, unknown])
+        XCTAssertTrue(ImmediateCleanup(artifacts: [unknown], minimumAge: 10 * 60, now: self.now).isEmpty)
     }
 
-    func testNothingToDeleteWhenEverythingIsNewAndTheDiskHasRoom() {
-        let today = folder("today/target", gigabytes: 40, usedDaysAgo: 0.1)
-        let plan = ImmediateCleanup(artifacts: [today], volume: disk(freeGigabytes: 200), now: now)
-        XCTAssertTrue(plan.isEmpty)
-        XCTAssertEqual(plan.expectedBytes, 0)
+    func testTheDefaultAgeIsOneDay() {
+        let yesterday = folder("a/target", gigabytes: 1, usedDaysAgo: 1.1)
+        let today = folder("b/target", gigabytes: 1, usedDaysAgo: 0.9)
+        XCTAssertEqual(ImmediateCleanup(artifacts: [yesterday, today], now: now).folders, [yesterday])
     }
 
-    func testOnAFullDiskNewerFoldersFollowOldestFirstUntilThereIsRoom() {
-        // A 500 GB disk has room from 50 GB free. With 2 GB free, 48 GB are missing.
-        let old = folder("old/target", gigabytes: 10, usedDaysAgo: 30)
-        let threeDays = folder("three-days/target", gigabytes: 30, usedDaysAgo: 3)
-        let yesterday = folder("yesterday/target", gigabytes: 20, usedDaysAgo: 1)
-        let today = folder("today/target", gigabytes: 60, usedDaysAgo: 0.1)
-        let plan = ImmediateCleanup(
-            artifacts: [today, yesterday, old, threeDays], volume: disk(freeGigabytes: 2), now: now)
-
-        XCTAssertEqual(plan.neededBytes, 48 * gigabyte)
-        XCTAssertEqual(plan.queue, [old, threeDays, yesterday, today])
-        XCTAssertEqual(plan.expected, [old, threeDays, yesterday])
-        XCTAssertTrue(plan.includesRecent)
-        XCTAssertTrue(plan.shouldDelete(yesterday, removedBytes: 40 * gigabyte))
-        XCTAssertFalse(plan.shouldDelete(today, removedBytes: 60 * gigabyte))
-    }
-
-    func testTheQueueStartsWithTheLargestUnusedFolderThatCanStartAtOnce() {
+    func testTheQueueStartsWithTheLargestFolderThatCanStartAtOnce() {
         let target = folder("project/target", gigabytes: 30, usedDaysAgo: 20)
         let derivedData = folder("DerivedData/App-abc", .xcodeDerivedData, gigabytes: 4, usedDaysAgo: 20)
         let modules = folder("project/node_modules", .nodeModules, gigabytes: 1, usedDaysAgo: 20)
-        let today = folder("new/target", gigabytes: 50, usedDaysAgo: 0.1)
-        let plan = ImmediateCleanup(
-            artifacts: [modules, target, derivedData, today], volume: disk(freeGigabytes: 1), now: now)
-        XCTAssertEqual(plan.queue, [target, derivedData, modules, today])
-        XCTAssertEqual(
-            plan.queue { $0.id != target.id && $0.id != today.id }, [derivedData, target, modules, today])
-        XCTAssertEqual(plan.queue { $0.id == today.id }, plan.queue, "A newer folder never jumps the queue")
-        XCTAssertEqual(plan.queue { _ in false }, plan.queue)
+        let plan = ImmediateCleanup(artifacts: [modules, target, derivedData], now: now)
+        XCTAssertEqual(plan.queue { _ in true }, [target, derivedData, modules])
+        XCTAssertEqual(plan.queue { $0.id != target.id }, [derivedData, target, modules])
+        XCTAssertEqual(plan.queue { _ in false }, [target, derivedData, modules])
     }
 
     func testTheCacheOfAnOpenAppIsLeftAlone() {
-        let editor = folder("Library/Caches/com.example.Editor", .appCache, gigabytes: 3, usedDaysAgo: 30)
-        let closed = folder("Library/Caches/com.example.Closed", .appCache, gigabytes: 2, usedDaysAgo: 30)
+        let open = folder("Library/Caches/com.example.Editor", .appCache, gigabytes: 3, usedDaysAgo: 20)
+        let helper = folder("Library/Caches/com.example.Editor.helper", .appCache, gigabytes: 2, usedDaysAgo: 20)
+        let closed = folder("Library/Caches/org.other.Tool", .appCache, gigabytes: 1, usedDaysAgo: 20)
         let plan = ImmediateCleanup(
-            artifacts: [editor, closed], volume: disk(freeGigabytes: 1),
-            appsRunning: ["com.example.editor.helper", "org.other.App"], now: now)
-        XCTAssertEqual(plan.queue, [closed])
+            artifacts: [open, helper, closed], appsRunning: ["com.example.Editor"], now: now)
+        XCTAssertEqual(plan.folders, [closed])
     }
 
-    func testAFolderWithoutADateCountsAsNew() {
-        let unknown = folder("unknown/target", gigabytes: 9, usedDaysAgo: nil)
-        XCTAssertTrue(ImmediateCleanup(artifacts: [unknown], volume: disk(freeGigabytes: 200), now: now).isEmpty)
-        XCTAssertEqual(ImmediateCleanup(artifacts: [unknown], volume: disk(freeGigabytes: 1), now: now).expected, [unknown])
+    func testTheAmountsSayWhatEachAgeWouldDelete() {
+        let month = folder("a/target", gigabytes: 1, usedDaysAgo: 40)
+        let twoDays = folder("b/target", gigabytes: 2, usedDaysAgo: 2)
+        let twoHours = folder("c/target", gigabytes: 4, usedDaysAgo: 2.0 / 24)
+        let fiveMinutes = folder("d/target", gigabytes: 8, usedDaysAgo: 5.0 / (24 * 60))
+        let amounts = ImmediateCleanup.amounts(artifacts: [month, twoDays, twoHours, fiveMinutes], now: now)
+        XCTAssertEqual(amounts.map(\.age), ImmediateCleanup.ages)
+        func bytes(_ age: TimeInterval) -> Int64? { amounts.first { $0.age == age }?.bytes }
+        XCTAssertEqual(bytes(0), 15 * gigabyte)
+        XCTAssertEqual(bytes(10 * 60), 7 * gigabyte)
+        XCTAssertEqual(bytes(hour), 7 * gigabyte)
+        XCTAssertEqual(bytes(3 * hour), 3 * gigabyte)
+        XCTAssertEqual(bytes(24 * hour), 3 * gigabyte)
+        XCTAssertEqual(bytes(7 * 24 * hour), 1 * gigabyte)
+        XCTAssertEqual(bytes(30 * 24 * hour), 1 * gigabyte)
+        XCTAssertEqual(amounts.first { $0.age == 24 * hour }?.folders, 2)
+    }
+
+    func testAgeWording() {
+        XCTAssertEqual(AgeText.short(0), "Any")
+        XCTAssertEqual(AgeText.short(30 * 60), "30 min")
+        XCTAssertEqual(AgeText.short(12 * hour), "12 h")
+        XCTAssertEqual(AgeText.short(7 * 24 * hour), "1 wk")
+        XCTAssertEqual(AgeText.short(30 * 24 * hour), "1 mo")
+        XCTAssertEqual(AgeText.long(hour), "1 hour")
+        XCTAssertEqual(AgeText.long(3 * 24 * hour), "3 days")
+        XCTAssertEqual(AgeText.condition(30 * 60), "last written to more than 30 minutes ago")
+        XCTAssertEqual(AgeText.condition(0), "of any age")
     }
 }
 
@@ -105,6 +113,12 @@ final class FreeSpaceNowTests: XCTestCase {
         try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
         try Data("[workspace]".utf8).write(to: target.deletingLastPathComponent().appendingPathComponent("Cargo.toml"))
         try Data(repeating: 7, count: megabytes * megabyte).write(to: target.appendingPathComponent("output"))
+        // The dates on disk say the same as the saved list. The file comes first, because
+        // writing it gave the folder a new date.
+        let written = Date().addingTimeInterval(-days * 24 * 60 * 60)
+        for path in [target.appendingPathComponent("output").path, target.path] {
+            try FileManager.default.setAttributes([.modificationDate: written], ofItemAtPath: path)
+        }
         return Artifact(kind: .rustTarget, path: target.path,
                         projectPath: target.deletingLastPathComponent().path,
                         allocatedBytes: Int64(megabytes * megabyte), createdAt: nil,
@@ -169,25 +183,65 @@ final class FreeSpaceNowTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: unused.path))
     }
 
-    func testOnAFullDiskItDeletesNewFoldersOldestFirstAndStopsWhenThereIsRoom() async throws {
+    func testTheChosenAgeDecidesWhatIsDeletedAlsoOnADiskThatIsAlmostFull() async throws {
         let fixture = try ModelFixture()
         defer { fixture.remove() }
         let threeDays = try target(in: fixture, project: "three-days", megabytes: 1, usedDaysAgo: 3)
-        let yesterday = try target(in: fixture, project: "yesterday", megabytes: 1, usedDaysAgo: 1)
-        let today = try target(in: fixture, project: "today", megabytes: 1, usedDaysAgo: 0.1)
-        try save([today, yesterday, threeDays], in: fixture)
-        // The disk has room from 20 GB free. One and a half megabytes are missing.
-        let model = fixture.model(volume: disk(freeBytes: 20_000_000_000 - Int64(megabyte * 3 / 2)))
+        let twoHours = try target(in: fixture, project: "two-hours", megabytes: 1, usedDaysAgo: 2.0 / 24)
+        let today = try target(in: fixture, project: "today", megabytes: 1, usedDaysAgo: 0.01)
+        try save([today, twoHours, threeDays], in: fixture)
+        let model = fixture.model(volume: disk(freeBytes: 1_000_000_000))
         model.refreshVolume()
-        XCTAssertEqual(model.pressure, .low)
+        XCTAssertEqual(model.pressure, .critical)
+        model.minimumAge = 60 * 60
 
         await model.freeSpaceNow()
 
         XCTAssertFalse(FileManager.default.fileExists(atPath: threeDays.path))
-        XCTAssertFalse(FileManager.default.fileExists(atPath: yesterday.path))
+        XCTAssertFalse(FileManager.default.fileExists(atPath: twoHours.path))
         XCTAssertTrue(FileManager.default.fileExists(atPath: today.url.appendingPathComponent("output").path))
         XCTAssertEqual(model.snapshot.artifacts.map(\.id), [today.id])
         XCTAssertEqual(model.run?.failures, [])
+    }
+
+    func testAFolderThatABuildWroteToAfterTheScanIsLeftAlone() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        // The saved list says both folders are a month old. A build has written to one since.
+        let idle = try target(in: fixture, project: "idle", megabytes: 1, usedDaysAgo: 30)
+        let building = try target(in: fixture, project: "building", megabytes: 1, usedDaysAgo: 30)
+        let deep = building.url.appendingPathComponent("debug/deps/a/b")
+        try FileManager.default.createDirectory(at: deep, withIntermediateDirectories: true)
+        try Data("object".utf8).write(to: deep.appendingPathComponent("unit.o"))
+        try save([idle, building], in: fixture)
+        let model = fixture.model(volume: disk(freeBytes: 100_000_000_000))
+        model.refreshVolume()
+
+        await model.freeSpaceNow()
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: idle.path))
+        XCTAssertTrue(FileManager.default.fileExists(atPath: deep.appendingPathComponent("unit.o").path))
+        XCTAssertEqual(model.run?.leftInUse, 1)
+        XCTAssertEqual(model.run?.failures, [])
+        XCTAssertEqual(model.snapshot.artifacts.map(\.id), [building.id])
+        XCTAssertTrue(model.immediateCleanup.isEmpty, "The list has the new date, so the folder is not offered again")
+    }
+
+    func testChoosingAnAgeUnchecksFoldersTheListNoLongerShows() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let old = try target(in: fixture, project: "old", megabytes: 1, usedDaysAgo: 30)
+        let today = try target(in: fixture, project: "today", megabytes: 1, usedDaysAgo: 0.1)
+        try save([old, today], in: fixture)
+        let model = fixture.model(volume: disk(freeBytes: 100_000_000_000))
+        model.minimumAge = 0
+        model.select([old, today])
+        XCTAssertEqual(model.selectedArtifactIDs, [old.id, today.id])
+
+        model.minimumAge = 24 * 60 * 60
+
+        XCTAssertEqual(model.selectedArtifactIDs, [old.id])
+        XCTAssertEqual(model.minimumAge, 24 * 60 * 60)
     }
 
     func testItDoesNotWaitForARunningScan() async throws {

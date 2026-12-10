@@ -20,6 +20,17 @@ public struct WriteCheck: Equatable, Sendable {
   }
 }
 
+/// Thrown for a folder that something wrote to less than the minimum age ago.
+public struct RecentlyWritten: Error, LocalizedError, Equatable {
+  /// The newest write found in the folder.
+  public let writtenAt: Date
+  /// The seconds from that write to the check.
+  public let age: TimeInterval
+  public var errorDescription: String? {
+    "Something wrote to this folder \(RecentWrites.ageText(age)) ago, so it was left alone"
+  }
+}
+
 /// Finds out when a folder was last written to. A build that runs in a folder writes to it,
 /// so a folder with a recent write is in use and must not be deleted under that build.
 public enum RecentWrites {
@@ -80,8 +91,7 @@ public enum RecentWrites {
       newest = try check(folder, cancelled: cancelled).newestWrite
     }
     guard let newest, now.timeIntervalSince(newest) < minimumAge else { return }
-    throw AgentServiceError.refused(
-      "Something wrote to this folder \(ageText(max(0, now.timeIntervalSince(newest)))) ago, so it was left alone")
+    throw RecentlyWritten(writtenAt: newest, age: max(0, now.timeIntervalSince(newest)))
   }
 
   /// "40 seconds", "12 minutes", "3 hours", "9 days".

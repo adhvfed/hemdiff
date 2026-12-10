@@ -87,6 +87,9 @@ final class AppModel: ObservableObject {
     /// folder is tracked. Free Space Now deletes such a folder without starting Git.
     private var untrackedProofs: [Artifact.ID: GitIndexStamp] = [:]
     private var isAskingGit = false
+    /// For the folder Free Now starts with: a recent read of every entry in it, which says
+    /// when the folder was last written to. The click then reads only the top of the folder.
+    private var writeChecks: [Artifact.ID: WriteCheck] = [:]
     private var cleanupWorker: Task<ReclaimResult, Never>?
     private var scanGeneration = UUID()
     private var maintainedContentIndex: String?
@@ -103,6 +106,7 @@ final class AppModel: ObservableObject {
     static let backgroundScanInterval: TimeInterval = 6 * 60 * 60
     private static let rootsDefaultsKey = "scanRootPaths"
     private static let automaticScanKey = "scansAutomatically"
+    private static let minimumAgeKey = "freeNowMinimumAge"
 
     init(
         scanner: ArtifactScanner = ArtifactScanner(),
@@ -172,6 +176,7 @@ final class AppModel: ObservableObject {
         gitAnswerTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.askGitAboutUnusedFolders()
+                await self?.checkFirstFolderForWrites()
                 // A commit or `git add` makes the saved answer of that repository unusable.
                 // A round in which every answer still holds only reads file dates.
                 try? await Task.sleep(for: .seconds(10))
@@ -462,9 +467,27 @@ final class AppModel: ObservableObject {
 
     // MARK: - Free Space Now
 
-    /// What the Free Space Now button deletes at this moment.
+    /// The seconds since the last write from which Free Now deletes a folder, and from
+    /// which the Clean Up list shows it. 0 stands for any age.
+    var minimumAge: TimeInterval {
+        get { defaults.object(forKey: Self.minimumAgeKey) as? Double ?? ImmediateCleanup.defaultAge }
+        set {
+            objectWillChange.send()
+            defaults.set(newValue, forKey: Self.minimumAgeKey)
+            // A checked folder that the list no longer shows must not be deleted by Free Space.
+            let shown = Set(snapshot.artifacts.filter { ImmediateCleanup.isOldEnough($0, for: newValue) }.map(\.id))
+            selectedArtifactIDs.formIntersection(shown)
+        }
+    }
+
+    /// What the Free Now button deletes at this moment.
     var immediateCleanup: ImmediateCleanup {
-        ImmediateCleanup(artifacts: snapshot.artifacts, volume: volume, appsRunning: openApps())
+        ImmediateCleanup(artifacts: snapshot.artifacts, minimumAge: minimumAge, appsRunning: openApps())
+    }
+
+    /// What Free Now would delete at each age the window offers.
+    var ageAmounts: [AgeAmount] {
+        ImmediateCleanup.amounts(artifacts: snapshot.artifacts, appsRunning: openApps())
     }
 
     /// Deletes what `immediateCleanup` lists, starting at once and without a review.
@@ -473,19 +496,44 @@ final class AppModel: ObservableObject {
         guard !isCleanupBlocked, !isShowingSetup else { return }
         let plan = immediateCleanup
         guard !plan.isEmpty else { return }
-        let expected = plan.expected
         let service = cleanup
         let proofs = untrackedProofs
-        let queue = plan.queue { service.startsWithoutGit($0, untracked: proofs) }
+        let checks = writeChecks
+        let minimumAge: TimeInterval? = plan.minimumAge > 0 ? plan.minimumAge : nil
+        let now = Date()
+        let queue = plan.queue { folder in
+            guard service.startsWithoutGit(folder, untracked: proofs) else { return false }
+            guard minimumAge != nil else { return true }
+            return checks[folder.id].map { now.timeIntervalSince($0.checkedAt) <= RecentWrites.checkLifetime } ?? false
+        }
         await runCleanup(
-            of: queue, shownAsWorking: expected, worktrees: [],
-            expectedCount: expected.count, expectedBytes: plan.expectedBytes, clickedAt: clickedAt
+            of: queue, shownAsWorking: queue, worktrees: [],
+            expectedCount: queue.count, expectedBytes: plan.expectedBytes, clickedAt: clickedAt
         ) { progress in
             service.deleteNow(
-                queue, untracked: proofs, progress: progress,
-                shouldDelete: { plan.shouldDelete($0, removedBytes: progress.state.removedBytes) },
-                cancelled: { Task.isCancelled })
+                queue, untracked: proofs, minimumAge: minimumAge, writeChecks: checks,
+                progress: progress, cancelled: { Task.isCancelled })
         }
+    }
+
+    /// Reads every entry of the folder Free Now would start with, to learn when it was last
+    /// written to. The click then starts without that read. It runs only while the disk is
+    /// short of room, because that is when the button is pressed in a hurry.
+    func checkFirstFolderForWrites() async {
+        let plan = immediateCleanup
+        guard plan.minimumAge > 0, pressure != .fine, !isCleanupBlocked,
+              !ProcessInfo.processInfo.isLowPowerModeEnabled else {
+            writeChecks = [:]
+            return
+        }
+        let service = cleanup
+        let proofs = untrackedProofs
+        guard let first = plan.queue(startingWith: { service.startsWithoutGit($0, untracked: proofs) }).first else {
+            writeChecks = [:]
+            return
+        }
+        let check = await Task.detached(priority: .utility) { try? RecentWrites.check(first.url) }.value
+        writeChecks = check.map { [first.id: $0] } ?? [:]
     }
 
     /// Asks Git ahead of time about the folders Free Space Now would delete, so the click
@@ -496,7 +544,7 @@ final class AppModel: ObservableObject {
         defer { isAskingGit = false }
         let service = cleanup
         let known = untrackedProofs
-        let folders = immediateCleanup.queue
+        let folders = immediateCleanup.folders
         let fresh = await Task.detached(priority: .utility) {
             service.untrackedProofs(for: folders.filter { !service.startsWithoutGit($0, untracked: known) })
         }.value
@@ -605,6 +653,18 @@ final class AppModel: ObservableObject {
                 result.failures[artifact.id].map {
                     CleanupFailure(id: artifact.id, path: artifact.path, message: Self.plainReason($0, path: artifact.path))
                 }
+            }
+            current.leftInUse = result.leftInUse.count
+            // The list learns the new date, so the folder moves to where the age scale puts it.
+            snapshot.artifacts = snapshot.artifacts.map { artifact in
+                guard let written = result.leftInUse[artifact.id] else { return artifact }
+                return Artifact(
+                    kind: artifact.kind, path: artifact.path, projectPath: artifact.projectPath,
+                    repositoryRootPath: artifact.repositoryRootPath,
+                    repositoryCommonPath: artifact.repositoryCommonPath,
+                    allocatedBytes: artifact.allocatedBytes, createdAt: artifact.createdAt,
+                    modifiedAt: written, worktreeName: artifact.worktreeName,
+                    fileIdentity: artifact.fileIdentity)
             }
             current.wasStopped = cleanupWorker?.isCancelled ?? false
             cleanupWorker = nil

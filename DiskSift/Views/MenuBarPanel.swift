@@ -95,6 +95,10 @@ struct MenuBarPanel: View {
             } else {
                 FreeSpaceNowButton(plan: plan)
             }
+            HStack(spacing: 4) {
+                Text("Free Now deletes:").font(.caption).foregroundStyle(.secondary)
+                AgeMenu()
+            }
 
             VStack(alignment: .leading, spacing: 2) {
                 ForEach(largestGroups) { group in

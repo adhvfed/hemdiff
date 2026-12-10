@@ -61,6 +61,8 @@ struct CleanupRun: Equatable {
     var failures: [CleanupFailure] = []
     var keptRepositories = 0
     var keptSpecialFiles = 0
+    /// Folders left alone because something wrote to them more recently than the minimum age.
+    var leftInUse = 0
     var wasStopped = false
     var freeBytesBefore: Int64?
     var freeBytesAfter: Int64?

@@ -544,8 +544,11 @@ final class InteractiveCleanupTests: XCTestCase {
     let result = service.deleteNow([inUse, old], minimumAge: 30 * 60)
 
     XCTAssertEqual(result.reclaimedIDs, [old.id])
-    XCTAssertTrue(result.failures[inUse.id]?.contains("wrote to this folder 5 minutes ago") == true,
-      result.failures[inUse.id] ?? "no failure")
+    XCTAssertEqual(try XCTUnwrap(result.leftInUse[inUse.id]).timeIntervalSinceNow, -300, accuracy: 5)
+    XCTAssertTrue(result.failures.isEmpty)
+    XCTAssertEqual(
+      RecentlyWritten(writtenAt: Date(), age: 300).localizedDescription,
+      "Something wrote to this folder 5 minutes ago, so it was left alone")
     XCTAssertTrue(FileManager.default.fileExists(atPath: written.path))
     XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
   }
@@ -573,7 +576,7 @@ final class InteractiveCleanupTests: XCTestCase {
 
     let result = service.deleteNow([artifact], minimumAge: 30 * 60, writeChecks: [artifact.id: check])
 
-    XCTAssertNotNil(result.failures[artifact.id])
+    XCTAssertNotNil(result.leftInUse[artifact.id])
     XCTAssertTrue(FileManager.default.fileExists(atPath: started.appendingPathComponent("unit.o").path))
   }
 
@@ -593,7 +596,7 @@ final class InteractiveCleanupTests: XCTestCase {
     let result = service.deleteNow(
       [artifact], minimumAge: 30 * 60, writeChecks: [artifact.id: outdated])
 
-    XCTAssertNotNil(result.failures[artifact.id])
+    XCTAssertNotNil(result.leftInUse[artifact.id])
     XCTAssertTrue(FileManager.default.fileExists(atPath: written.path))
   }
 

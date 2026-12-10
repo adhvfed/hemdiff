@@ -182,9 +182,7 @@ struct FreeSpaceNowButton: View {
     }
 
     private var caption: String {
-        plan.includesRecent
-            ? "Starts at once and does not ask. Deletes build output and caches, oldest first, until the disk has room again."
-            : "Starts at once and does not ask. Deletes build output and caches that nothing used for a week."
+        "Starts at once and does not ask. Deletes build output and caches \(AgeText.condition(plan.minimumAge))."
     }
 }
 
@@ -276,6 +274,11 @@ struct CleanupRunStatus: View {
         }
         if !run.failures.isEmpty {
             parts.append("\(run.failures.count) of \(run.itemCount) could not be deleted")
+        }
+        if run.leftInUse > 0 {
+            parts.append(run.leftInUse == 1
+                ? "left 1 folder that is in use"
+                : "left \(run.leftInUse) folders that are in use")
         }
         if run.keptRepositories > 0 {
             parts.append(run.keptRepositories == 1

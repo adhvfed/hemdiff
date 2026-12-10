@@ -8,9 +8,15 @@ struct CleanupView: View {
     @State private var collapsed = Set<String>()
     @State private var showsKept = Set<String>()
 
+    /// Build output and caches old enough for the age chosen in the age scale.
+    private var shownArtifacts: [Artifact] {
+        let age = model.minimumAge
+        return model.snapshot.artifacts.filter { ImmediateCleanup.isOldEnough($0, for: age) }
+    }
+
     private var groups: [CleanupGroup] {
         CleanupList.groups(
-            artifacts: model.snapshot.artifacts,
+            artifacts: shownArtifacts,
             worktrees: model.worktrees,
             category: category,
             search: search
@@ -26,6 +32,7 @@ struct CleanupView: View {
         VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 16) {
                 DiskHeader()
+                if !model.snapshot.artifacts.isEmpty { AgeScale() }
                 if hasAnything {
                     HStack(spacing: 10) {
                         CategoryChips(category: $category)
@@ -51,7 +58,8 @@ struct CleanupView: View {
                                 toggleKept: { showsKept.formSymmetricDifference([group.id]) }
                             )
                         }
-                        if groups.isEmpty {
+                        newerFoldersNote
+                        if groups.isEmpty, hiddenByAge.isEmpty {
                             ReviewEmptyState(
                                 title: search.isEmpty ? "Nothing in this category" : "No folder matches “\(search)”",
                                 detail: search.isEmpty ? "Choose All to see everything that can be deleted."
@@ -70,6 +78,31 @@ struct CleanupView: View {
         .navigationTitle("Clean Up")
         .onDisappear {
             if !model.isMenuBarCleanupReview { model.cancelCleanupReview() }
+        }
+    }
+
+    /// Folders the age scale keeps out of the list, because something wrote to them too recently.
+    private var hiddenByAge: [Artifact] {
+        let age = model.minimumAge
+        return model.snapshot.artifacts.filter { !ImmediateCleanup.isOldEnough($0, for: age) }
+    }
+
+    @ViewBuilder
+    private var newerFoldersNote: some View {
+        let hidden = hiddenByAge
+        if !hidden.isEmpty {
+            HStack(spacing: 10) {
+                Image(systemName: "clock").foregroundStyle(.secondary)
+                let bytes = ByteText.compact(hidden.reduce(0) { $0 + $1.allocatedBytes })
+                Text(hidden.count == 1
+                    ? "1 folder (\(bytes)) is not shown. Something wrote to it less than \(AgeText.long(model.minimumAge)) ago."
+                    : "\(hidden.count) folders (\(bytes)) are not shown. Something wrote to them less than \(AgeText.long(model.minimumAge)) ago.")
+                    .font(.callout).foregroundStyle(.secondary)
+                Spacer(minLength: 8)
+                Button("Show Any Age") { model.minimumAge = 0 }
+            }
+            .padding(.horizontal, 14).padding(.vertical, 10)
+            .background(DiskSiftTheme.card, in: RoundedRectangle(cornerRadius: 10))
         }
     }
 
@@ -161,10 +194,6 @@ struct DiskHeader: View {
                 HStack(spacing: 12) {
                     Text(advice).font(.callout).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 8)
-                    let plan = model.immediateCleanup
-                    if !plan.isEmpty, model.run == nil {
-                        FreeSpaceNowButton(plan: plan, showsCaption: false)
-                    }
                 }
             } else {
                 Text("Checking the disk…").font(.title2).foregroundStyle(.secondary)

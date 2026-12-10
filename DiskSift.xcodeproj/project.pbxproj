@@ -67,6 +67,7 @@
 		E5D7F259C3D92AA591B70219 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D4518745E021F3CA2E3DD90 /* AppModel.swift */; };
 		E8D895BA236498311BC5E237 /* LoginItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6FA58BCBA00D9481E6EEB4B7 /* LoginItem.swift */; };
 		EA9F20CE84ED7078E423F684 /* TrashView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F06B15F2A3519855E64F3C90 /* TrashView.swift */; };
+		F06A2D871E28CCA4783135A0 /* AgeScale.swift in Sources */ = {isa = PBXBuildFile; fileRef = 44175E1F9CECAA0E79036291 /* AgeScale.swift */; };
 		F4F47F06BA171ADEAF542BB5 /* HemdiffCore in Frameworks */ = {isa = PBXBuildFile; productRef = FA9750F6BA159F30436A2C1B /* HemdiffCore */; };
 		F94765B0F9F3DFEEE62BE2A4 /* ContentClassificationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 901A9E8FAE8C5F22BFAC5226 /* ContentClassificationTests.swift */; };
 /* End PBXBuildFile section */
@@ -101,6 +102,7 @@
 		373FB5B8014253444628BABB /* FileReviewModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileReviewModel.swift; sourceTree = "<group>"; };
 		3E81775606F72D2842244F8A /* FileGitProtection.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FileGitProtection.swift; sourceTree = "<group>"; };
 		433FE09B066DE4CE6FEE6C74 /* SnapshotStore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SnapshotStore.swift; sourceTree = "<group>"; };
+		44175E1F9CECAA0E79036291 /* AgeScale.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AgeScale.swift; sourceTree = "<group>"; };
 		4CA0E4A675AD75787A15990B /* ScanProcessTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ScanProcessTests.swift; sourceTree = "<group>"; };
 		50017B0DB86D22AA4CE08F66 /* ProjectSuggestions.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectSuggestions.swift; sourceTree = "<group>"; };
 		5794AE8D13B55C7994B2F800 /* MenuBarController.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarController.swift; sourceTree = "<group>"; };
@@ -164,6 +166,7 @@
 		12A6853D70A886A604FD304E /* Views */ = {
 			isa = PBXGroup;
 			children = (
+				44175E1F9CECAA0E79036291 /* AgeScale.swift */,
 				EA0284845B1AECA635DAB190 /* ArtifactRow.swift */,
 				67E09CB16FD5E20618B6BBC3 /* CleanupBar.swift */,
 				B39D6608BBBDDC0175033CFA /* CleanupView.swift */,
@@ -450,6 +453,7 @@
 			isa = PBXSourcesBuildPhase;
 			buildActionMask = 2147483647;
 			files = (
+				F06A2D871E28CCA4783135A0 /* AgeScale.swift in Sources */,
 				E5D7F259C3D92AA591B70219 /* AppModel.swift in Sources */,
 				D8ED1354C1923C787A6FE890 /* AppPaths.swift in Sources */,
 				936618E93D9EAE41A31A4CE9 /* ArtifactRow.swift in Sources */,

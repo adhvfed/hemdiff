@@ -1,80 +1,66 @@
 import Foundation
 
-/// What the Free Space Now button deletes, and in which order. Nothing is reviewed first.
+/// What the Free Now button deletes, and in which order. Nothing is reviewed first.
 ///
-/// Build output and caches that nothing wrote to for a week are all deleted, largest first.
-/// When the disk is still short of room after that, newer folders follow, oldest first,
-/// and only until the disk has room again. Worktrees are never part of it.
+/// Build output and caches that nothing wrote to for the minimum age are deleted, largest
+/// first. A build that runs in a folder writes to it, so a minimum age of half an hour
+/// leaves alone what a build or a coding agent uses right now. Worktrees are never part of it.
 struct ImmediateCleanup: Equatable {
-    /// Folders that nothing wrote to for a week. All of them are deleted.
-    let unused: [Artifact]
-    /// Newer folders, oldest first. They are deleted one by one while the disk is short of room.
-    let recent: [Artifact]
-    /// The bytes to free before the disk has room again. 0 when it has room already.
-    let neededBytes: Int64
-    private let unusedIDs: Set<Artifact.ID>
+    /// The folders that are deleted, largest first.
+    let folders: [Artifact]
+    /// The seconds since the last write from which a folder is deleted. 0 deletes any folder.
+    let minimumAge: TimeInterval
 
-    static let unusedAfter: TimeInterval = 7 * 24 * 60 * 60
+    /// The ages the window offers, youngest first. 0 stands for any age.
+    static let ages: [TimeInterval] = [
+        0, 10 * 60, 30 * 60, 60 * 60, 3 * 60 * 60, 12 * 60 * 60,
+        24 * 60 * 60, 3 * 24 * 60 * 60, 7 * 24 * 60 * 60, 30 * 24 * 60 * 60,
+    ]
+    static let defaultAge: TimeInterval = 24 * 60 * 60
 
     /// `appsRunning` holds the bundle identifiers of the open apps. The cache of an open app
     /// is left alone, because the app can misbehave when its cache disappears under it.
-    init(artifacts: [Artifact], volume: VolumeSnapshot?, appsRunning: Set<String> = [], now: Date = Date()) {
-        let limit = now.addingTimeInterval(-Self.unusedAfter)
-        var unused: [Artifact] = []
-        var recent: [Artifact] = []
-        for artifact in artifacts where !Self.belongsToOpenApp(artifact, appsRunning) {
-            // A folder without a known date counts as new. It is deleted only when needed.
-            if let used = artifact.lastUsedAt, used < limit {
-                unused.append(artifact)
-            } else {
-                recent.append(artifact)
-            }
-        }
-        unused.sort { $0.allocatedBytes > $1.allocatedBytes }
-        recent.sort { ($0.lastUsedAt ?? limit) < ($1.lastUsedAt ?? limit) }
-        self.unused = unused
-        self.recent = recent
-        unusedIDs = Set(unused.map(\.id))
-        neededBytes = volume.map { max(0, DiskPressure.roomyFreeBytes(on: $0) - $0.availableBytes) } ?? 0
+    init(
+        artifacts: [Artifact], minimumAge: TimeInterval = ImmediateCleanup.defaultAge,
+        appsRunning: Set<String> = [], now: Date = Date()
+    ) {
+        self.minimumAge = minimumAge
+        folders = artifacts
+            .filter { !Self.belongsToOpenApp($0, appsRunning) && Self.isOldEnough($0, for: minimumAge, now: now) }
+            .sorted { $0.allocatedBytes > $1.allocatedBytes }
     }
 
-    /// Every folder that can be deleted, in the order it is tried.
-    var queue: [Artifact] { unused + recent }
+    /// True when the last write to the folder is at least `minimumAge` ago.
+    /// A folder without a known date is old enough only for "any age".
+    static func isOldEnough(_ artifact: Artifact, for minimumAge: TimeInterval, now: Date = Date()) -> Bool {
+        guard minimumAge > 0 else { return true }
+        guard let written = artifact.lastUsedAt else { return false }
+        return now.timeIntervalSince(written) >= minimumAge
+    }
 
-    /// The queue with the largest unused folder that `startsAtOnce` accepts moved to the
-    /// front. Some folders need a Git process before they can be deleted, and a process
-    /// takes long to start on a machine that is out of disk. With a folder in front that
-    /// needs none, the first bytes are freed without waiting for anything.
+    /// The folders in the order they are tried, with the largest one that `startsAtOnce`
+    /// accepts moved to the front. Some folders need a Git process or a read of every entry
+    /// before they can be deleted. With a folder in front that needs neither, the first bytes
+    /// are freed without waiting for anything.
     func queue(startingWith startsAtOnce: (Artifact) -> Bool) -> [Artifact] {
-        var queue = queue
-        if let first = unused.firstIndex(where: startsAtOnce), first > 0 {
+        var queue = folders
+        if let first = queue.firstIndex(where: startsAtOnce), first > 0 {
             queue.insert(queue.remove(at: first), at: 0)
         }
         return queue
     }
 
-    /// The folders that are deleted when every folder has the size the scan measured.
-    var expected: [Artifact] {
-        var freed = unused.reduce(Int64(0)) { $0 + $1.allocatedBytes }
-        var result = unused
-        for artifact in recent {
-            guard freed < neededBytes else { break }
-            result.append(artifact)
-            freed += artifact.allocatedBytes
+    var expectedBytes: Int64 { folders.reduce(0) { $0 + $1.allocatedBytes } }
+
+    var isEmpty: Bool { folders.isEmpty }
+
+    /// What each age in `ages` would delete. The window draws its age scale from this.
+    static func amounts(artifacts: [Artifact], appsRunning: Set<String> = [], now: Date = Date()) -> [AgeAmount] {
+        let candidates = artifacts.filter { !belongsToOpenApp($0, appsRunning) }
+        return ages.map { age in
+            let matching = candidates.filter { isOldEnough($0, for: age, now: now) }
+            return AgeAmount(age: age, bytes: matching.reduce(0) { $0 + $1.allocatedBytes }, folders: matching.count)
         }
-        return result
-    }
-
-    var expectedBytes: Int64 { expected.reduce(0) { $0 + $1.allocatedBytes } }
-
-    var isEmpty: Bool { unused.isEmpty && (recent.isEmpty || neededBytes == 0) }
-
-    /// True when newer folders are deleted too, because the unused ones do not free enough.
-    var includesRecent: Bool { expected.count > unused.count }
-
-    /// Asked right before each folder, with the bytes this cleanup has freed so far.
-    func shouldDelete(_ artifact: Artifact, removedBytes: Int64) -> Bool {
-        unusedIDs.contains(artifact.id) || removedBytes < neededBytes
     }
 
     private static func belongsToOpenApp(_ artifact: Artifact, _ appsRunning: Set<String>) -> Bool {
@@ -86,5 +72,44 @@ struct ImmediateCleanup: Equatable {
             let running = running.lowercased()
             return running == name || running.hasPrefix(name + ".") || name.hasPrefix(running + ".")
         }
+    }
+}
+
+/// What Free Now deletes at one minimum age.
+struct AgeAmount: Identifiable, Equatable {
+    let age: TimeInterval
+    let bytes: Int64
+    let folders: Int
+    var id: TimeInterval { age }
+}
+
+enum AgeText {
+    /// "1 day", "30 minutes". For the sentence "last written to more than 1 day ago".
+    static func long(_ age: TimeInterval) -> String {
+        let (count, unit) = parts(age)
+        let word = ["min": "minute", "h": "hour", "d": "day", "wk": "week", "mo": "month"][unit] ?? unit
+        return "\(count) \(word)\(count == 1 ? "" : "s")"
+    }
+
+    /// "1 d", "30 min". For the labels under the age scale.
+    static func short(_ age: TimeInterval) -> String {
+        guard age > 0 else { return "Any" }
+        let (count, unit) = parts(age)
+        return "\(count) \(unit)"
+    }
+
+    /// "last written to more than 1 day ago", or "of any age" for 0.
+    static func condition(_ age: TimeInterval) -> String {
+        age > 0 ? "last written to more than \(long(age)) ago" : "of any age"
+    }
+
+    private static func parts(_ age: TimeInterval) -> (Int, String) {
+        let minutes = Int(age / 60)
+        if minutes < 60 { return (minutes, "min") }
+        if minutes < 24 * 60 { return (minutes / 60, "h") }
+        let days = minutes / (24 * 60)
+        if days < 7 { return (days, "d") }
+        if days < 30 { return (days / 7, "wk") }
+        return (days / 30, "mo")
     }
 }

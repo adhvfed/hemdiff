@@ -201,11 +201,15 @@ public struct ReclaimResult: Sendable {
     /// Sockets, pipes, devices and mounts found inside the cleaned folders. Each was
     /// left in place, with the folders that lead to it.
     public let keptSpecialFiles: Int
+    /// Folders left alone because something wrote to them too recently, each with the
+    /// time of that write. They are not failures: the folder is in use.
+    public let leftInUse: [Artifact.ID: Date]
 
     public init(
         reclaimedIDs: Set<Artifact.ID>, reclaimedBytes: Int64, failures: [String: String],
-        keptRepositories: Int = 0, keptSpecialFiles: Int = 0
+        keptRepositories: Int = 0, keptSpecialFiles: Int = 0, leftInUse: [Artifact.ID: Date] = [:]
     ) {
+        self.leftInUse = leftInUse
         self.reclaimedIDs = reclaimedIDs
         self.reclaimedBytes = reclaimedBytes
         self.failures = failures
