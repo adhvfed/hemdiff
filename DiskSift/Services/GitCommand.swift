@@ -109,12 +109,13 @@ private final class RunningProcess: @unchecked Sendable {
             try process.run()
         } catch {
             self.continuation = nil
+            process.terminationHandler = nil
             lock.unlock()
             continuation.resume(throwing: GitCommandError.couldNotStart(error.localizedDescription))
             return
         }
         launched = true
-        let timer = DispatchWorkItem { [self] in stop(GitCommandError.timedOut) }
+        let timer = DispatchWorkItem { [weak self] in self?.stop(GitCommandError.timedOut) }
         self.timer = timer
         lock.unlock()
         Self.drain(outputPipe, into: standardOutput, group: readers)
@@ -131,6 +132,7 @@ private final class RunningProcess: @unchecked Sendable {
         let continuation = continuation
         self.continuation = nil
         timer?.cancel()
+        timer = nil
         lock.unlock()
         continuation?.resume(throwing: error)
     }
@@ -140,6 +142,10 @@ private final class RunningProcess: @unchecked Sendable {
         let continuation = continuation
         self.continuation = nil
         timer?.cancel()
+        timer = nil
+        // The process holds its handler, and the handler holds this object. Without this
+        // line the two keep each other, and the pipes of every command stay open.
+        process.terminationHandler = nil
         lock.unlock()
         guard let continuation else { return }
         if standardOutput.overflow || standardError.overflow {
@@ -152,6 +158,8 @@ private final class RunningProcess: @unchecked Sendable {
     private static func drain(_ pipe: Pipe, into buffer: CappedBuffer, group: DispatchGroup) {
         DispatchQueue.global(qos: .userInitiated).async {
             defer { group.leave() }
+            // Closed here, so the file does not stay open until the pipe object is let go.
+            defer { try? pipe.fileHandleForReading.close() }
             while true {
                 let chunk = pipe.fileHandleForReading.availableData
                 if chunk.isEmpty { break }

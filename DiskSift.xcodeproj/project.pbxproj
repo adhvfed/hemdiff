@@ -50,6 +50,7 @@
 		936618E93D9EAE41A31A4CE9 /* ArtifactRow.swift in Sources */ = {isa = PBXBuildFile; fileRef = EA0284845B1AECA635DAB190 /* ArtifactRow.swift */; };
 		9480D06BC464EB458D9B4C46 /* ArtifactScannerTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 18F012DA0114BDD88AC00A52 /* ArtifactScannerTests.swift */; };
 		9CBDC9D872369DDC5F656273 /* FileReviewModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 373FB5B8014253444628BABB /* FileReviewModel.swift */; };
+		9E0E1C19B1A03E973110BBED /* GitCommandTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = F13B6F88D02094D63354C73C /* GitCommandTests.swift */; };
 		A0FDFDBF589820B04B7936F0 /* ContentModels.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9A4C096A02C0E81A933C571D /* ContentModels.swift */; };
 		A26F07ED668E21A24C5B98D2 /* WorktreeInspector.swift in Sources */ = {isa = PBXBuildFile; fileRef = 26CEC5435636FB61BFE9C46C /* WorktreeInspector.swift */; };
 		A517412098B9DED0D2A03098 /* ScanProcess.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5FC76850855AA06AA5BECC7E /* ScanProcess.swift */; };
@@ -153,6 +154,7 @@
 		EA9152DC80AD2CDC659899AF /* ArtifactScanner.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArtifactScanner.swift; sourceTree = "<group>"; };
 		EB76BCA7D5EF85913CE82FF5 /* SettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = SettingsView.swift; sourceTree = "<group>"; };
 		F06B15F2A3519855E64F3C90 /* TrashView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = TrashView.swift; sourceTree = "<group>"; };
+		F13B6F88D02094D63354C73C /* GitCommandTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = GitCommandTests.swift; sourceTree = "<group>"; };
 		F2C10D5C1DD58AEDC83D24F3 /* FindProjectsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = FindProjectsView.swift; sourceTree = "<group>"; };
 		FCBF29A2B44F1B22370A84CF /* ImmediateCleanup.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ImmediateCleanup.swift; sourceTree = "<group>"; };
 		FDABE96C32373F37155A8830 /* ManagementComponents.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ManagementComponents.swift; sourceTree = "<group>"; };
@@ -239,6 +241,7 @@
 				1CD2AE316CB4B6E2CB2C0A5D /* ContentIndexUpdateTests.swift */,
 				05BF02622486A13BB8411A80 /* FileOperationsTests.swift */,
 				BABE629CB9AF63A00D4CFA86 /* FileReviewModelTests.swift */,
+				F13B6F88D02094D63354C73C /* GitCommandTests.swift */,
 				BED88FB30A53D0D3A770BBFE /* GitWorktreeTests.swift */,
 				1F1D5B5A493D900A0464D4C4 /* ImmediateCleanupTests.swift */,
 				9434D37A01F7129AA50A2EB7 /* MainWindowTests.swift */,
@@ -469,6 +472,7 @@
 				1BFD723376FF5252495A970A /* ContentIndexUpdateTests.swift in Sources */,
 				4B6BBB1AD55F5333AE46F0AC /* FileOperationsTests.swift in Sources */,
 				38D82AD788FC7313E555598F /* FileReviewModelTests.swift in Sources */,
+				9E0E1C19B1A03E973110BBED /* GitCommandTests.swift in Sources */,
 				2489A82CAAFD38FC3B5FBCED /* GitWorktreeTests.swift in Sources */,
 				637BE2C0732D99AF448FC0A1 /* ImmediateCleanupTests.swift in Sources */,
 				0051C86DEBF5F353A85D0EF2 /* MainWindowTests.swift in Sources */,
