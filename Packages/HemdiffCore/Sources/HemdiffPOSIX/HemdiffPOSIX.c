@@ -374,11 +374,17 @@ int hmd_run(const char *const *argv, char **output, size_t *length,
             if (result == pid) reaped = 1;
             else if (result < 0 && errno != EINTR) { failed = 1; break; }
         }
+        if (eof) {
+            // The output is complete and only the exit status is missing. A process that
+            // closed its output is about to exit, so the status is asked for again soon.
+            if (!reaped) usleep(500);
+            continue;
+        }
         struct pollfd ready = { descriptors[0], POLLIN | POLLHUP, 0 };
-        int result = poll(eof ? NULL : &ready, eof ? 0 : 1, 100);
+        int result = poll(&ready, 1, 100);
         if (result < 0 && errno == EINTR) continue;
         if (result < 0) { failed = 1; break; }
-        if (!result || eof) continue;
+        if (!result) continue;
         ssize_t count = read(descriptors[0], bytes + used, limit - used);
         if (count == 0) eof = 1;
         else if (count < 0 && errno != EAGAIN && errno != EINTR) { failed = 1; break; }

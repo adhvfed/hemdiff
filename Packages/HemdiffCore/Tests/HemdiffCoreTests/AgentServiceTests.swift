@@ -317,6 +317,16 @@ final class AgentServiceTests: XCTestCase {
     XCTAssertLessThan(Date().timeIntervalSince(start), 3)
     XCTAssertThrowsError(try HostCommand.run(["/bin/sh", "-c", "sleep 10"], cancelled: { true }))
   }
+  func testACommandThatEndsAtOnceReturnsAtOnce() throws {
+    // One slow start on a busy machine must not fail the test, so the middle of five counts.
+    var seconds: [TimeInterval] = []
+    for _ in 0..<5 {
+      let start = Date()
+      XCTAssertEqual(try HostCommand.run(["/usr/bin/true"]).0, 0)
+      seconds.append(Date().timeIntervalSince(start))
+    }
+    XCTAssertLessThan(seconds.sorted()[2], 0.08)
+  }
   func testKnownIdleBuildProcessWithProjectCWDIsBusy() throws {
     #if os(macOS) || os(Linux)
       let f = try Fixture()
