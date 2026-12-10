@@ -49,6 +49,9 @@ enum GitCommand {
     }
 
     /// Runs a program, collects both output streams, and kills it on timeout or task cancellation.
+    ///
+    /// Someone waits for the answer, so the output is read at user-initiated priority. At a
+    /// lower one, a machine that is busy building leaves the answer unread for many seconds.
     static func launch(executable: String, arguments: [String], environment: [String: String], timeout: Duration) async throws -> GitOutput {
         try Task.checkCancellation()
         let running = RunningProcess(executable: executable, arguments: arguments, environment: environment)
@@ -100,7 +103,7 @@ private final class RunningProcess: @unchecked Sendable {
             lock.lock()
             exited = true
             lock.unlock()
-            readers.notify(queue: .global(qos: .utility)) { self.finish(status: process.terminationStatus) }
+            readers.notify(queue: .global(qos: .userInitiated)) { self.finish(status: process.terminationStatus) }
         }
         do {
             try process.run()
@@ -116,7 +119,7 @@ private final class RunningProcess: @unchecked Sendable {
         lock.unlock()
         Self.drain(outputPipe, into: standardOutput, group: readers)
         Self.drain(errorPipe, into: standardError, group: readers)
-        DispatchQueue.global(qos: .utility).asyncAfter(deadline: .now() + timeout.seconds, execute: timer)
+        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + timeout.seconds, execute: timer)
     }
 
     /// Kills the process and answers the caller right away. Output still in flight is dropped.
@@ -147,7 +150,7 @@ private final class RunningProcess: @unchecked Sendable {
     }
 
     private static func drain(_ pipe: Pipe, into buffer: CappedBuffer, group: DispatchGroup) {
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             defer { group.leave() }
             while true {
                 let chunk = pipe.fileHandleForReading.availableData

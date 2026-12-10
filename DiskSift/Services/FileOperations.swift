@@ -44,7 +44,7 @@ struct FileOperations: Sendable {
     }
 
     func moveToTrash(_ items: [ContentItem], allowedRoots: [URL]) async -> FileOperationResult {
-        let work = Task.detached(priority: .utility) {
+        let work = Task.detached(priority: .userInitiated) {
             var result = FileOperationResult()
             let tracking = GitTracking.statuses(for: items.map(\.url), cancelled: { Task.isCancelled })
             for item in items {
@@ -81,7 +81,7 @@ struct FileOperations: Sendable {
     }
 
     func measureTrash(roots: [URL]? = nil) async -> TrashSnapshot {
-        await Task.detached(priority: .utility) {
+        await Task.detached(priority: .userInitiated) {
             var snapshot = TrashSnapshot(roots: roots ?? trashRoots())
             let cores = max(1, ProcessInfo.processInfo.activeProcessorCount)
             for root in snapshot.roots {
@@ -170,7 +170,7 @@ struct FileOperations: Sendable {
 
     /// Only delete the reviewed immediate children, never recursively empty a root or include new arrivals.
     func deleteFromTrash(_ items: [ContentItem], roots: [URL]) async -> FileOperationResult {
-        await Task.detached(priority: .utility) {
+        await Task.detached(priority: .userInitiated) {
             var result = FileOperationResult()
             for item in items {
                 do {

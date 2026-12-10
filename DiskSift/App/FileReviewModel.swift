@@ -35,12 +35,12 @@ final class FileReviewModel: ObservableObject {
         do {
             let result: ContentPage
             if let path = inventory.indexPath {
-                result = try await Task.detached(priority: .utility) {
+                result = try await Task.detached(priority: .userInitiated) {
                     try ContentIndex(path: path).page(kinds: kinds, search: search, order: order, offset: offset, limit: pageSize, excluding: inventory.removedPaths ?? [])
                 }.value
             } else {
                 // Pre-index snapshots stay reviewable until their replacement scan finishes.
-                result = await Task.detached(priority: .utility) {
+                result = await Task.detached(priority: .userInitiated) {
                 let matching = inventory.summaries.filter { kinds.isEmpty || kinds.contains($0.kind) }
                     .flatMap(\.largestItems).filter { search.isEmpty || $0.path.localizedStandardContains(search) }
                     .sorted(by: order.precedes)

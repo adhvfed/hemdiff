@@ -843,7 +843,7 @@ final class AppModel: ObservableObject {
         contentRevision += 1
         if let path = snapshot.content.indexPath {
             do {
-                let inventory = try await Task.detached(priority: .utility) { () throws -> ContentInventory? in
+                let inventory = try await Task.detached(priority: .userInitiated) { () throws -> ContentInventory? in
                     let index = try ContentIndex(path: path)
                     guard try index.remove(paths: paths) else { return nil }
                     return try index.inventory()
@@ -869,7 +869,7 @@ final class AppModel: ObservableObject {
         defer { finishInventoryUpdate() }
         let coverageErrors = snapshot.content.errorsSkipped
         do {
-            let inventory = try await Task.detached(priority: .utility) {
+            let inventory = try await Task.detached(priority: .userInitiated) {
                 let index = try ContentIndex(path: path)
                 if !pendingRemovals.isEmpty { try index.remove(paths: pendingRemovals) }
                 _ = try index.reclassifyIfNeeded()
@@ -891,7 +891,7 @@ final class AppModel: ObservableObject {
         isUpdatingInventory = true
         defer { finishInventoryUpdate() }
         let paths = Set(snapshot.artifacts.map(\.path) + visiblePaths)
-        let missing = await Task.detached(priority: .utility) {
+        let missing = await Task.detached(priority: .userInitiated) {
             paths.filter { path in
                 var info = stat()
                 return lstat(path, &info) != 0 && errno == ENOENT

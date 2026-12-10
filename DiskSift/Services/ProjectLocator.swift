@@ -158,7 +158,7 @@ struct ProjectLocator: Sendable {
         if !explicitRoots.isEmpty && configuration.automaticDiscoveryRoot != nil {
             let locatorCopy = self
             explicitGroup.enter()
-            DispatchQueue.global(qos: .utility).async {
+            DispatchQueue.global(qos: .userInitiated).async {
                 defer { explicitGroup.leave() }
                 var localMarkers = Set<ProjectMarker>()
                 var localRepositories = Set<URL>()
@@ -367,7 +367,7 @@ struct ProjectLocator: Sendable {
         let containerGroup = DispatchGroup()
 
         containerGroup.enter()
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             defer { containerGroup.leave() }
             do {
                 let found = try Self.knownContainerMarkers(in: automaticRoot, isCancelled: isCancelled)

@@ -48,7 +48,7 @@ struct ProjectSuggestions: Sendable {
         if Task.isCancelled { cancelFlag.cancel() }
         let isCancelled: @Sendable () -> Bool = { cancelFlag.isCancelled || Task.isCancelled }
         let (stream, continuation) = AsyncStream<ProjectSearchEvent>.makeStream()
-        let worker = Task.detached(priority: .utility) {
+        let worker = Task.detached(priority: .userInitiated) {
             let ticker = Task {
                 do {
                     while !Task.isCancelled {

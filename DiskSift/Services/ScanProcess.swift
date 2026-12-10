@@ -19,7 +19,7 @@ enum ScanProcess {
         let buffer = OutputBuffer()
         let reader = DispatchGroup()
         reader.enter()
-        DispatchQueue.global(qos: .utility).async {
+        DispatchQueue.global(qos: .userInitiated).async {
             defer { reader.leave() }
             while true {
                 let chunk = pipe.fileHandleForReading.availableData

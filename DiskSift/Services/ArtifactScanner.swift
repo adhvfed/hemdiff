@@ -57,7 +57,7 @@ struct ArtifactScanner: Sendable {
         let indexDirectory = self.indexDirectory
         let folderOpenCheck = self.folderOpenCheck
 
-        let work = Task.detached(priority: .utility) {
+        let work = Task.detached(priority: .userInitiated) {
             try Self.performScan(
                 locator: locator,
                 indexDirectory: indexDirectory,
@@ -102,7 +102,7 @@ struct ArtifactScanner: Sendable {
         if let publish = onArtifactsUpdated {
             onEarlyMarkers = { @Sendable earlyMarkers in
                 earlyGroup.enter()
-                DispatchQueue.global(qos: .utility).async {
+                DispatchQueue.global(qos: .userInitiated).async {
                     defer { earlyGroup.leave() }
                     guard !isCancelled() else { return }
                     if let partial = try? Self.measureMarkers(
