@@ -1,5 +1,13 @@
 import Foundation
 
+#if canImport(Darwin)
+  import Darwin
+#elseif canImport(Glibc)
+  import Glibc
+#elseif canImport(Musl)
+  import Musl
+#endif
+
 /// Tells whether a folder opens, without waiting forever for the reply.
 ///
 /// macOS protects some folders with a consent prompt. While the prompt is on
@@ -51,7 +59,7 @@ public final class FolderOpenCheck: @unchecked Sendable {
   }
 
   public static let openDirectory: @Sendable (String) -> Bool = { path in
-    let descriptor = Darwin.open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+    let descriptor = openFolder(path)
     guard descriptor >= 0 else { return false }
     close(descriptor)
     return true
@@ -61,4 +69,9 @@ public final class FolderOpenCheck: @unchecked Sendable {
   private final class Reply: @unchecked Sendable {
     var opened = false
   }
+}
+
+/// The system call `open`, outside the class, where `open` is the property of a check.
+private func openFolder(_ path: String) -> Int32 {
+  open(path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
 }
