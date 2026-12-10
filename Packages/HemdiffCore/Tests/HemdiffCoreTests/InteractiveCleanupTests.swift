@@ -506,4 +506,116 @@ final class InteractiveCleanupTests: XCTestCase {
     defer { try? FileManager.default.removeItem(at: home) }
     XCTAssertNil(GitIndexStamp.current(forFolderAt: artifact.projectURL))
   }
+
+  // MARK: Leaving folders that are in use
+
+  /// Sets the date of the folder and of everything in it.
+  private func age(_ folder: URL, by seconds: TimeInterval) throws {
+    let date = Date().addingTimeInterval(-seconds)
+    let paths = [folder.path] + (FileManager.default.enumerator(atPath: folder.path)?
+      .compactMap { $0 as? String }.map { folder.appendingPathComponent($0).path } ?? [])
+    // Children first: a change inside a folder would give the folder a new date.
+    for path in paths.reversed() {
+      try FileManager.default.setAttributes([.modificationDate: date], ofItemAtPath: path)
+    }
+  }
+
+  private func deepFile(in folder: URL) throws -> URL {
+    let deep = folder.appendingPathComponent("a/b/c/d/e")
+    try FileManager.default.createDirectory(at: deep, withIntermediateDirectories: true)
+    let file = deep.appendingPathComponent("unit.o")
+    try Data("object".utf8).write(to: file)
+    return file
+  }
+
+  func testDeleteNowLeavesAFolderThatWasWrittenToMoreRecentlyThanTheMinimumAge() throws {
+    let (home, inUse) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let old = try nodeModules(in: inUse.projectURL)
+    let written = try deepFile(in: inUse.url)
+    try age(inUse.url, by: 3 * 3_600)
+    try age(old.url, by: 3 * 3_600)
+    // A build wrote one file far down in the folder five minutes ago.
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date().addingTimeInterval(-300)], ofItemAtPath: written.path)
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+
+    let result = service.deleteNow([inUse, old], minimumAge: 30 * 60)
+
+    XCTAssertEqual(result.reclaimedIDs, [old.id])
+    XCTAssertTrue(result.failures[inUse.id]?.contains("wrote to this folder 5 minutes ago") == true,
+      result.failures[inUse.id] ?? "no failure")
+    XCTAssertTrue(FileManager.default.fileExists(atPath: written.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
+  }
+
+  func testDeleteNowDeletesAFolderWrittenToRecentlyWhenNoMinimumAgeIsGiven() throws {
+    let (home, artifact) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+    XCTAssertEqual(service.deleteNow([artifact]).reclaimedIDs, [artifact.id])
+  }
+
+  func testAFreshWriteCheckStillNoticesANewFileNearTheTop() throws {
+    let (home, artifact) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    try age(artifact.url, by: 3 * 3_600)
+    let check = try RecentWrites.check(artifact.url)
+    XCTAssertEqual(try XCTUnwrap(check.newestWrite).timeIntervalSinceNow, -3 * 3_600, accuracy: 5)
+    // A build starts after the check and creates a file two levels down.
+    let started = artifact.url.appendingPathComponent("debug/deps")
+    try FileManager.default.createDirectory(at: started, withIntermediateDirectories: true)
+    try Data("new".utf8).write(to: started.appendingPathComponent("unit.o"))
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+
+    let result = service.deleteNow([artifact], minimumAge: 30 * 60, writeChecks: [artifact.id: check])
+
+    XCTAssertNotNil(result.failures[artifact.id])
+    XCTAssertTrue(FileManager.default.fileExists(atPath: started.appendingPathComponent("unit.o").path))
+  }
+
+  func testAnOldWriteCheckIsNotTrusted() throws {
+    let (home, artifact) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let written = try deepFile(in: artifact.url)
+    try age(artifact.url, by: 3 * 3_600)
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: written.path)
+    // This check is a minute old and says that nothing was written for three hours.
+    let outdated = WriteCheck(
+      checkedAt: Date().addingTimeInterval(-60), newestWrite: Date().addingTimeInterval(-3 * 3_600))
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+
+    let result = service.deleteNow(
+      [artifact], minimumAge: 30 * 60, writeChecks: [artifact.id: outdated])
+
+    XCTAssertNotNil(result.failures[artifact.id])
+    XCTAssertTrue(FileManager.default.fileExists(atPath: written.path))
+  }
+
+  func testAFreshWriteCheckOfAnOldFolderLetsItBeDeleted() throws {
+    let (home, artifact) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    _ = try deepFile(in: artifact.url)
+    try age(artifact.url, by: 3 * 3_600)
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+
+    let result = service.deleteNow(
+      [artifact], minimumAge: 30 * 60, writeChecks: [artifact.id: try RecentWrites.check(artifact.url)])
+
+    XCTAssertEqual(result.reclaimedIDs, [artifact.id])
+  }
+
+  func testAgeText() {
+    XCTAssertEqual(RecentWrites.ageText(40), "40 seconds")
+    XCTAssertEqual(RecentWrites.ageText(300), "5 minutes")
+    XCTAssertEqual(RecentWrites.ageText(2 * 3_600), "2 hours")
+    XCTAssertEqual(RecentWrites.ageText(9 * 86_400), "9 days")
+    XCTAssertEqual(RecentWrites.ageText(3_600), "60 minutes")
+  }
 }

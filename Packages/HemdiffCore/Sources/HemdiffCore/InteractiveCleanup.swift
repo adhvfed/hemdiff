@@ -225,8 +225,13 @@ public struct InteractiveCleanup: Sendable {
   ///
   /// `untracked` comes from `untrackedProofs`. For a folder whose proof still holds, the
   /// answer from Git is reused. For every other folder Git is asked again.
+  ///
+  /// With `minimumAge`, a folder that something wrote to more recently is left alone and
+  /// reported as a failure with that reason. Every entry of the folder is read to find
+  /// out, unless `writeChecks` holds a check of it that is a few seconds old.
   public func deleteNow(
     _ artifacts: [Artifact], untracked: [Artifact.ID: GitIndexStamp] = [:],
+    minimumAge: TimeInterval? = nil, writeChecks: [Artifact.ID: WriteCheck] = [:],
     progress: CleanupProgress? = nil,
     shouldDelete: (Artifact) -> Bool = { _ in true },
     cancelled: () -> Bool = { false }
@@ -250,6 +255,11 @@ public struct InteractiveCleanup: Sendable {
           }
           do {
             try validator.validate(artifact)
+            if let minimumAge {
+              try RecentWrites.refuseRecentlyWritten(
+                artifact.url, minimumAge: minimumAge, known: writeChecks[artifact.id],
+                cancelled: cancelled)
+            }
             if !startsWithoutGit(artifact, untracked: untracked) {
               try HostCommand.refuseTracked(artifact, cancelled: cancelled)
             }
