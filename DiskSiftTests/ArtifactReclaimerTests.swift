@@ -148,11 +148,9 @@ final class ArtifactReclaimerTests: XCTestCase {
         )
 
         let service = InteractiveCleanup(activity: IdleCleanupTestActivity(), quietInterval: 0, coordinationDirectory: fixture.appendingPathComponent("coordination"))
-        let plan = try service.prepare([rustArtifact, nodeArtifact])
-        let result = service.execute(plan)
+        let result = service.deleteNow([rustArtifact, nodeArtifact])
 
         XCTAssertEqual(result.reclaimedIDs, [rustArtifact.id, nodeArtifact.id])
-        XCTAssertEqual(result.reclaimedBytes, plan.estimatedBytes)
         XCTAssertTrue(result.failures.isEmpty)
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
         XCTAssertFalse(FileManager.default.fileExists(atPath: nodeModules.path))
@@ -186,7 +184,7 @@ final class ArtifactReclaimerTests: XCTestCase {
         }
     }
 
-    func testValidationRejectsFolderReplacedSinceScan() throws {
+    func testValidationAcceptsFolderBuiltAgainSinceScan() throws {
         let project = FileManager.default.temporaryDirectory
             .appendingPathComponent("DiskSiftReclaim-\(UUID().uuidString)", isDirectory: true)
         let target = project.appendingPathComponent("target", isDirectory: true)
@@ -207,9 +205,7 @@ final class ArtifactReclaimerTests: XCTestCase {
             fileIdentity: scannedIdentity
         )
 
-        XCTAssertThrowsError(try ArtifactReclaimer().validate(artifact)) { error in
-            XCTAssertEqual(error as? ReclaimValidationError, .changedSinceScan)
-        }
+        XCTAssertNoThrow(try ArtifactReclaimer().validate(artifact))
     }
 
     func testValidationRejectsSymbolicLinkArtifact() throws {

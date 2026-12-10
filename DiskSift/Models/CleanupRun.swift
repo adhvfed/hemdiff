@@ -63,6 +63,10 @@ struct CleanupRun: Equatable {
     var keptSpecialFiles = 0
     /// Folders left alone because something wrote to them more recently than the minimum age.
     var leftInUse = 0
+    /// Files that a build changed while its folder was deleted. They stayed.
+    var leftChanged = 0
+    /// Files that macOS refused to delete: locked, or owned by another user.
+    var leftLocked = 0
     var wasStopped = false
     var freeBytesBefore: Int64?
     var freeBytesAfter: Int64?

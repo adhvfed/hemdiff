@@ -14,21 +14,26 @@ Press **Free … Now**. Hemdiff starts to delete at once and asks nothing first.
 The button is at the top of the window and in the menu bar panel, and
 **View → Free Space Now** (⇧⌘⌫) does the same.
 
-- Build output and caches that nothing wrote to for a day are deleted, largest
-  first.
+- Build output and caches that nothing wrote to for half an hour are deleted,
+  largest first. Agents and builds keep what they are working with.
 - To change the age, click a column of the age scale at the top of the window,
   from **10 min** to **30 d**, or **Any**. Each column shows how much there is
-  at that age. With **30 min**, you can clean old build output while agents and
-  builds keep what they are working with.
-- Right before a folder is deleted, Hemdiff reads the newest write inside it.
-  When a build wrote to it after the scan, the folder stays and the result bar
-  says that it is in use.
+  at that age. With **Any**, everything in the list goes.
+- Right before a folder is deleted, Hemdiff reads the dates at the top of it.
+  When a build wrote there after the scan, the folder stays and the result bar
+  says how many folders were kept for that reason.
 - Git worktrees are never part of it, and neither is the cache of an app that
   is open.
 
-Each folder gets the same checks as a reviewed cleanup, right before it is
-deleted. A folder that fails a check is left alone and listed with the reason.
-The result bar shows how long the first delete took after the click.
+A delete does not stop for a build that is running. When a file cannot be
+removed, because a build wrote it during the delete or because it is locked,
+that file stays and everything else in the folder goes. The result bar counts
+the files that stayed. It also shows how long the first delete took after the
+click.
+
+The list does not have to be fresh. A folder that was deleted and built again
+since the scan is still build output, so it is deleted. A folder that is
+already gone counts as done.
 
 To be fast when it matters, Hemdiff has to run already. In **Settings →
 General**, **Open Hemdiff at login** starts it in the menu bar, and **Tell me
@@ -103,13 +108,15 @@ last word.
 ### Deleting
 
 Check folders in the **Clean Up** list and press **Free Space…**. The bar at the bottom
-shows the exact folders first. Before it deletes anything, Hemdiff checks the
-folder identity, project marker, Git index and subtree safety again. Links are
+shows the exact folders first, and **Delete Permanently** works at once. The
+age filter does not apply here: what you ticked is deleted. Before a folder is
+deleted, Hemdiff checks that it is still a build folder: its path, its project
+marker and that Git tracks nothing in it. Links are
 never followed, and Git repositories, mount points, sockets and pipes found
 inside a folder are kept. While a cleanup runs you see the freed bytes and the current folder, and
 **Stop** ends it at the next file, or before the next worktree. When it is done, the bar shows how
-much was freed and lists every folder that failed with the reason. Stop running
-builds and dev servers first. Deletion is permanent.
+much was freed and lists every folder that failed with the reason. A build that
+runs during the delete does not stop it. Deletion is permanent.
 
 ## Finding projects
 

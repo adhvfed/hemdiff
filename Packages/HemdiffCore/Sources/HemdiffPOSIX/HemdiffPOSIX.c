@@ -18,6 +18,7 @@
 #include <signal.h>
 #include <pthread.h>
 #include <limits.h>
+#include <sys/resource.h>
 
 #ifdef __APPLE__
 #include <sys/attr.h>
@@ -1385,23 +1386,38 @@ static inline int is_vcs_name(const char *name) {
     return (c1 == 'g' && c2 == 'i' && c3 == 't') || (c1 == 's' && c2 == 'v' && c3 == 'n');
 }
 
+#define HMD_REMOVE_QUEUE 32
+
+// A folder that one thread found and another thread empties.
 typedef struct {
-    int root_fd;
+    int fd;
+    // The folder that holds it, to remove it by `name` once it is empty. -1 for the root.
+    int parent_fd;
+    char name[NAME_MAX + 1];
+    int64_t bytes;
+    int depth;
+} hmd_remove_job;
+
+typedef struct {
     uint64_t expected_device;
     uint64_t expected_mount_id;
     int (*cancelled)(void *);
     void *cancel_ctx;
 
-    char **top_subdirs;
-    uint64_t *top_inodes;
-    int64_t *top_bytes;
-    size_t top_count;
-    size_t next_idx;
     pthread_mutex_t lock;
+    pthread_cond_t wake;
+    hmd_remove_job queue[HMD_REMOVE_QUEUE];
+    int queued;
+    int working;
+    int idle;
+    int sharing;
+
     int64_t total_bytes;
     int64_t *live_bytes;
     int kept_repositories;
     int kept_special;
+    int left_changed;
+    int left_locked;
     int stop_reason;
 } hmd_remove_state;
 
@@ -1417,21 +1433,9 @@ static inline int remove_get_stop(hmd_remove_state *st) {
     return HMD_REMOVE_OK;
 }
 
-static inline void remove_fail(hmd_remove_state *st, int reason) {
-    int expected = HMD_REMOVE_OK;
-    __atomic_compare_exchange_n(&st->stop_reason, &expected, reason,
-                                0, __ATOMIC_RELAXED, __ATOMIC_RELAXED);
-}
-
 static inline int64_t hmd_stat_alloc_bytes(const hmd_stat *info) {
     uint64_t cap = (uint64_t)INT64_MAX / 512ULL;
     return (int64_t)(info->blocks > cap ? cap : info->blocks) * 512LL;
-}
-
-// A failed unlink or open is a permission problem when the kernel says so
-// (an immutable flag, a file owned by another user). Everything else is I/O.
-static inline void remove_fail_errno(hmd_remove_state *st) {
-    remove_fail(st, (errno == EACCES || errno == EPERM) ? HMD_REMOVE_PERMISSION : HMD_REMOVE_IO_ERROR);
 }
 
 // Bytes of one removed entry, also published to the caller's live counter.
@@ -1455,29 +1459,55 @@ static inline void remove_keep_special(hmd_remove_state *st) {
     __atomic_add_fetch(&st->kept_special, 1, __ATOMIC_RELAXED);
 }
 
-// Returns 0 when the directory is now empty, 1 when it still holds something that was
-// kept (so the caller must leave it in place), and -1 on failure.
-static int remove_dir_recursive(hmd_remove_state *st, int dirfd_val, int depth, int64_t *out_bytes) {
-    *out_bytes = 0;
-    if (remove_get_stop(st) != HMD_REMOVE_OK) return -1;
-    if (depth > HMD_MEASURE_MAX_DEPTH) {
-        remove_fail(st, HMD_REMOVE_TOO_DEEP);
+// An entry that could not be removed stays, and the removal goes on with the next one.
+// A build that runs in the folder creates, replaces and deletes entries all the time, so
+// one of them must not stop the removal of the rest. `error` is the errno of the failed
+// call: a permission problem is counted apart from every other reason.
+static inline void remove_leave(hmd_remove_state *st, int error) {
+    int *counter = (error == EACCES || error == EPERM) ? &st->left_locked : &st->left_changed;
+    __atomic_add_fetch(counter, 1, __ATOMIC_RELAXED);
+}
+
+// Hands a subfolder to a thread that waits for work. Returns 0 when no thread waits, and
+// the caller then empties the subfolder itself. So the queue is never longer than the
+// number of waiting threads, and few descriptors are open at a time.
+static int remove_share(hmd_remove_state *st, int fd, int parent_fd, const char *name,
+                        int64_t bytes, int depth) {
+    if (!st->sharing || strlen(name) > NAME_MAX) return 0;
+    int shared = 0;
+    pthread_mutex_lock(&st->lock);
+    if (st->idle > st->queued && st->queued < HMD_REMOVE_QUEUE) {
+        int parent_copy = dup(parent_fd);
+        if (parent_copy >= 0) {
+            hmd_remove_job *job = &st->queue[st->queued++];
+            job->fd = fd;
+            job->parent_fd = parent_copy;
+            strcpy(job->name, name);
+            job->bytes = bytes;
+            job->depth = depth;
+            shared = 1;
+            pthread_cond_signal(&st->wake);
+        }
+    }
+    pthread_mutex_unlock(&st->lock);
+    return shared;
+}
+
+// Empties one folder and closes `fd`. Returns 0 when the folder is now empty, 1 when
+// something stays in it or a subfolder went to another thread, and -1 when the removal
+// was cancelled.
+static int remove_dir(hmd_remove_state *st, int fd, int depth) {
+    if (remove_get_stop(st) != HMD_REMOVE_OK) {
+        close(fd);
         return -1;
     }
-    int dup_fd = dup(dirfd_val);
-    if (dup_fd < 0) {
-        remove_fail(st, HMD_REMOVE_IO_ERROR);
-        return -1;
-    }
-    DIR *dir = fdopendir(dup_fd);
+    DIR *dir = fdopendir(fd);
     if (!dir) {
-        close(dup_fd);
-        remove_fail(st, HMD_REMOVE_IO_ERROR);
-        return -1;
+        remove_leave(st, errno);
+        close(fd);
+        return 1;
     }
 
-    int64_t removed = 0;
-    int kept = 0;
     struct dirent *de;
     // Read every name before the first unlink, so a repository is kept whole
     // even when `.git` sorts after its other entries.
@@ -1489,142 +1519,158 @@ static int remove_dir_recursive(hmd_remove_state *st, int dirfd_val, int depth, 
         }
     }
     rewinddir(dir);
+
+    int64_t removed = 0;
+    int remains = 0;
     unsigned int tick = 0;
     while ((de = readdir(dir)) != NULL) {
         if ((++tick & 127u) == 0 && remove_get_stop(st) != HMD_REMOVE_OK) break;
         const char *name = de->d_name;
         if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
         if (is_vcs_name(name)) {
-            remove_fail(st, HMD_REMOVE_NESTED_VCS);
+            // Created after the names were read. What is left of the folder stays.
+            __atomic_add_fetch(&st->kept_repositories, 1, __ATOMIC_RELAXED);
+            remains = 1;
             break;
         }
         hmd_stat info;
-        if (hmd_stat_child(dirfd_val, name, &info) != 0) {
-            remove_fail(st, HMD_REMOVE_IO_ERROR);
-            break;
+        if (hmd_stat_child(fd, name, &info) != 0) {
+            // ENOENT: something else deleted the entry, which is the result wanted.
+            if (errno != ENOENT) {
+                remove_leave(st, errno);
+                remains = 1;
+            }
+            continue;
         }
         int is_dir = S_ISDIR(info.mode);
         if (info.mount_id != st->expected_mount_id || info.device != st->expected_device ||
             (!is_dir && !S_ISREG(info.mode) && !S_ISLNK(info.mode))) {
             remove_keep_special(st);
-            kept = 1;
+            remains = 1;
             continue;
         }
-        if (is_dir) {
-            int child_fd = openat(dirfd_val, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-            if (child_fd < 0) {
-                remove_fail_errno(st);
-                break;
+        if (!is_dir) {
+            if (unlinkat(fd, name, 0) == 0) {
+                removed = add_clamped_i64(removed, remove_count(st, hmd_stat_alloc_bytes(&info)));
+            } else if (errno != ENOENT) {
+                remove_leave(st, errno);
+                remains = 1;
             }
-            hmd_stat child_st;
-            if (hmd_stat_fd(child_fd, &child_st) != 0 ||
-                child_st.device != info.device ||
-                child_st.mount_id != info.mount_id ||
-                child_st.inode != info.inode) {
-                close(child_fd);
-                remove_fail(st, HMD_REMOVE_REPLACED);
-                break;
+            continue;
+        }
+        if (depth + 1 > HMD_MEASURE_MAX_DEPTH) {
+            remove_leave(st, 0);
+            remains = 1;
+            continue;
+        }
+        int child_fd = openat(fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (child_fd < 0) {
+            if (errno != ENOENT) {
+                remove_leave(st, errno);
+                remains = 1;
             }
-            remove_make_writable(child_fd, &child_st);
-            int64_t child_bytes = 0;
-            int rc = remove_dir_recursive(st, child_fd, depth + 1, &child_bytes);
+            continue;
+        }
+        // The open did not follow a link, so this is a real folder inside the tree. It
+        // may be a newer one than the one `info` describes, when a build replaced it.
+        hmd_stat child_st;
+        if (hmd_stat_fd(child_fd, &child_st) != 0 ||
+            child_st.device != st->expected_device ||
+            child_st.mount_id != st->expected_mount_id) {
             close(child_fd);
-            if (rc < 0) break;
-            removed = add_clamped_i64(removed, child_bytes);
-            if (rc > 0) {
-                kept = 1;
-                continue;
-            }
-            if (unlinkat(dirfd_val, name, AT_REMOVEDIR) != 0) {
-                remove_fail_errno(st);
-                break;
-            }
-            removed = add_clamped_i64(removed, remove_count(st, hmd_stat_alloc_bytes(&info)));
-        } else {
-            if (unlinkat(dirfd_val, name, 0) != 0) {
-                remove_fail_errno(st);
-                break;
-            }
-            removed = add_clamped_i64(removed, remove_count(st, hmd_stat_alloc_bytes(&info)));
+            remove_keep_special(st);
+            remains = 1;
+            continue;
+        }
+        remove_make_writable(child_fd, &child_st);
+        int64_t child_bytes = hmd_stat_alloc_bytes(&child_st);
+        if (remove_share(st, child_fd, fd, name, child_bytes, depth + 1)) {
+            remains = 1;
+            continue;
+        }
+        int rc = remove_dir(st, child_fd, depth + 1);
+        if (rc < 0) {
+            remains = 1;
+            break;
+        }
+        if (rc > 0) {
+            remains = 1;
+            continue;
+        }
+        if (unlinkat(fd, name, AT_REMOVEDIR) == 0) {
+            removed = add_clamped_i64(removed, remove_count(st, child_bytes));
+        } else if (errno != ENOENT) {
+            // ENOTEMPTY: a build wrote a new file into the folder after it was emptied.
+            remove_leave(st, errno);
+            remains = 1;
         }
     }
     closedir(dir);
-    *out_bytes = removed;
+    __atomic_add_fetch(&st->total_bytes, removed, __ATOMIC_RELAXED);
     if (remove_get_stop(st) != HMD_REMOVE_OK) return -1;
-    return kept;
+    return remains;
 }
 
 static void *remove_worker(void *arg) {
     hmd_remove_state *st = (hmd_remove_state *)arg;
-    int64_t worker_bytes = 0;
-
+    pthread_mutex_lock(&st->lock);
     for (;;) {
-        if (remove_get_stop(st) != HMD_REMOVE_OK) break;
-        pthread_mutex_lock(&st->lock);
-        size_t idx = st->next_idx;
-        if (idx >= st->top_count) {
-            pthread_mutex_unlock(&st->lock);
-            break;
+        // A thread that works can still queue subfolders, so the others wait for it.
+        while (st->queued == 0 && st->working > 0 &&
+               __atomic_load_n(&st->stop_reason, __ATOMIC_RELAXED) == HMD_REMOVE_OK) {
+            st->idle++;
+            pthread_cond_wait(&st->wake, &st->lock);
+            st->idle--;
         }
-        st->next_idx = idx + 1;
+        if (st->queued == 0) break;
+        hmd_remove_job job = st->queue[--st->queued];
+        st->working++;
         pthread_mutex_unlock(&st->lock);
 
-        const char *name = st->top_subdirs[idx];
-        uint64_t expected_ino = st->top_inodes[idx];
-        int child_fd = openat(st->root_fd, name, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
-        if (child_fd < 0) {
-            remove_fail_errno(st);
-            break;
+        int rc = remove_dir(st, job.fd, job.depth);
+        if (job.parent_fd >= 0) {
+            if (rc == 0) {
+                if (unlinkat(job.parent_fd, job.name, AT_REMOVEDIR) == 0) {
+                    __atomic_add_fetch(&st->total_bytes, remove_count(st, job.bytes), __ATOMIC_RELAXED);
+                } else if (errno != ENOENT) {
+                    remove_leave(st, errno);
+                }
+            }
+            close(job.parent_fd);
         }
-        hmd_stat child_st;
-        if (hmd_stat_fd(child_fd, &child_st) != 0 ||
-            child_st.device != st->expected_device ||
-            child_st.mount_id != st->expected_mount_id ||
-            child_st.inode != expected_ino) {
-            close(child_fd);
-            remove_fail(st, HMD_REMOVE_REPLACED);
-            break;
-        }
-        remove_make_writable(child_fd, &child_st);
-        int64_t sub_bytes = 0;
-        int rc = remove_dir_recursive(st, child_fd, 1, &sub_bytes);
-        close(child_fd);
-        if (rc < 0) break;
-        worker_bytes = add_clamped_i64(worker_bytes, sub_bytes);
-        if (rc > 0) continue;
-        if (unlinkat(st->root_fd, name, AT_REMOVEDIR) != 0) {
-            remove_fail_errno(st);
-            break;
-        }
-        worker_bytes = add_clamped_i64(worker_bytes, remove_count(st, st->top_bytes[idx]));
-    }
 
-    pthread_mutex_lock(&st->lock);
-    st->total_bytes = add_clamped_i64(st->total_bytes, worker_bytes);
+        pthread_mutex_lock(&st->lock);
+        st->working--;
+        pthread_cond_broadcast(&st->wake);
+    }
+    pthread_cond_broadcast(&st->wake);
     pthread_mutex_unlock(&st->lock);
     return NULL;
 }
 
-static int dir_is_empty(int dirfd_val) {
-    int dup_fd = dup(dirfd_val);
-    if (dup_fd < 0) return 0;
-    DIR *dir = fdopendir(dup_fd);
-    if (!dir) {
-        close(dup_fd);
-        return 0;
-    }
-    int empty = 1;
-    struct dirent *de;
-    while ((de = readdir(dir)) != NULL) {
-        const char *name = de->d_name;
-        if (name[0] == '.' && (name[1] == '\0' || (name[1] == '.' && name[2] == '\0'))) continue;
-        empty = 0;
-        break;
-    }
-    closedir(dir);
-    return empty;
+// Each thread holds one descriptor per folder level it is in. An app started from the
+// Finder may open only 256 files, which eight threads in a deep tree can use up.
+static void remove_allow_descriptors(void) {
+    struct rlimit limit;
+    if (getrlimit(RLIMIT_NOFILE, &limit) != 0 || limit.rlim_cur >= 4096) return;
+    rlim_t wanted = limit.rlim_max < 4096 ? limit.rlim_max : 4096;
+    if (wanted <= limit.rlim_cur) return;
+    limit.rlim_cur = wanted;
+    (void)setrlimit(RLIMIT_NOFILE, &limit);
 }
 
+// Removes the tree `name` inside `parent_path`. Every entry is checked right before its
+// unlink: links are never followed, and a repository, a mount or a special file stays with
+// the folders that lead to it.
+//
+// An entry that changes under the removal does not stop it. The entry is left and counted
+// in `out_left_changed`, or in `out_left_locked` when the system refused for lack of
+// permission. After the threads are done, one more pass removes the folders they emptied
+// for each other and tries again what failed the first time.
+//
+// Returns 0 when it ran to the end, with whatever it left counted. Returns -2 when it was
+// cancelled, and -1 with `out_reason` when the root is not the expected folder or is a
+// repository. In both cases entries removed before that stay removed.
 int hmd_remove_tree(const char *parent_path,
                     const char *name,
                     uint64_t expected_device,
@@ -1635,11 +1681,15 @@ int hmd_remove_tree(const char *parent_path,
                     int64_t *out_bytes,
                     int *out_kept_repositories,
                     int *out_kept_special,
+                    int *out_left_changed,
+                    int *out_left_locked,
                     int64_t *live_bytes,
                     int *out_reason) {
     if (out_bytes) *out_bytes = 0;
     if (out_kept_repositories) *out_kept_repositories = 0;
     if (out_kept_special) *out_kept_special = 0;
+    if (out_left_changed) *out_left_changed = 0;
+    if (out_left_locked) *out_left_locked = 0;
     if (out_reason) *out_reason = HMD_REMOVE_OK;
     if (!parent_path || !name || !name[0]) {
         if (out_reason) *out_reason = HMD_REMOVE_IO_ERROR;
@@ -1672,151 +1722,117 @@ int hmd_remove_tree(const char *parent_path,
         return -1;
     }
 
+    // A root that holds `.git` is a repository, not build output. It is refused with all
+    // its files in place.
+    int listing_fd = dup(root_fd);
+    DIR *listing = listing_fd >= 0 ? fdopendir(listing_fd) : NULL;
+    if (!listing) {
+        if (listing_fd >= 0) close(listing_fd);
+        close(root_fd);
+        close(parent_fd);
+        if (out_reason) *out_reason = HMD_REMOVE_IO_ERROR;
+        return -1;
+    }
+    int is_repository = 0;
+    struct dirent *entry;
+    while ((entry = readdir(listing)) != NULL) {
+        if (is_vcs_name(entry->d_name)) {
+            is_repository = 1;
+            break;
+        }
+    }
+    closedir(listing);
+    if (is_repository) {
+        close(root_fd);
+        close(parent_fd);
+        if (out_reason) *out_reason = HMD_REMOVE_NESTED_VCS;
+        return -1;
+    }
+
     if (max_threads < 1) max_threads = 1;
     if (max_threads > 8) max_threads = 8;
+    remove_allow_descriptors();
 
-    hmd_remove_state st;
-    memset(&st, 0, sizeof(st));
-    st.root_fd = root_fd;
-    st.expected_device = expected_device;
-    st.expected_mount_id = expected_mount_id;
-    st.cancelled = cancelled;
-    st.cancel_ctx = context;
-    st.live_bytes = live_bytes;
-    st.stop_reason = HMD_REMOVE_OK;
-    pthread_mutex_init(&st.lock, NULL);
+    hmd_remove_state *st = (hmd_remove_state *)calloc(1, sizeof(hmd_remove_state));
+    if (!st) {
+        close(root_fd);
+        close(parent_fd);
+        if (out_reason) *out_reason = HMD_REMOVE_IO_ERROR;
+        return -1;
+    }
+    st->expected_device = expected_device;
+    st->expected_mount_id = expected_mount_id;
+    st->cancelled = cancelled;
+    st->cancel_ctx = context;
+    st->live_bytes = live_bytes;
+    st->stop_reason = HMD_REMOVE_OK;
+    pthread_mutex_init(&st->lock, NULL);
+    pthread_cond_init(&st->wake, NULL);
     remove_make_writable(root_fd, &root_st);
 
-    size_t top_cap = 0;
-    int dup_fd = dup(root_fd);
-    if (dup_fd < 0) {
-        remove_fail(&st, HMD_REMOVE_IO_ERROR);
-    } else {
-        DIR *dir = fdopendir(dup_fd);
-        if (!dir) {
-            close(dup_fd);
-            remove_fail(&st, HMD_REMOVE_IO_ERROR);
+    // The threads empty the tree. A folder that one thread handed to another is empty
+    // afterwards, but the folders above it are still there.
+    int first_fd = dup(root_fd);
+    if (first_fd >= 0) {
+        st->sharing = max_threads > 1;
+        st->queue[0].fd = first_fd;
+        st->queue[0].parent_fd = -1;
+        st->queue[0].name[0] = '\0';
+        st->queue[0].bytes = 0;
+        st->queue[0].depth = 0;
+        st->queued = 1;
+        pthread_t threads[8];
+        int spawned = 0;
+        for (int i = 0; i < max_threads - 1; i++) {
+            if (pthread_create(&threads[spawned], NULL, remove_worker, st) == 0) spawned++;
+        }
+        remove_worker(st);
+        for (int i = 0; i < spawned; i++) pthread_join(threads[i], NULL);
+    }
+
+    // One pass on this thread removes those folders. It also tries again what a thread
+    // could not remove, and removes what a build wrote in the meantime. It sees everything
+    // that is left, so it counts what stays from zero.
+    int rest = -1;
+    if (remove_get_stop(st) == HMD_REMOVE_OK) {
+        st->sharing = 0;
+        __atomic_store_n(&st->kept_repositories, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&st->kept_special, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&st->left_changed, 0, __ATOMIC_RELAXED);
+        __atomic_store_n(&st->left_locked, 0, __ATOMIC_RELAXED);
+        int last_fd = dup(root_fd);
+        if (last_fd >= 0) {
+            rest = remove_dir(st, last_fd, 0);
         } else {
-            struct dirent *de;
-            // Read every name before the first unlink. A root that holds `.git` is a
-            // repository, not build output, and must be refused with all its files in place.
-            while ((de = readdir(dir)) != NULL) {
-                if (is_vcs_name(de->d_name)) {
-                    remove_fail(&st, HMD_REMOVE_NESTED_VCS);
-                    break;
-                }
-            }
-            rewinddir(dir);
-            unsigned int tick = 0;
-            while (st.stop_reason == HMD_REMOVE_OK && (de = readdir(dir)) != NULL) {
-                if ((++tick & 127u) == 0 && remove_get_stop(&st) != HMD_REMOVE_OK) break;
-                const char *ename = de->d_name;
-                if (ename[0] == '.' && (ename[1] == '\0' || (ename[1] == '.' && ename[2] == '\0'))) continue;
-                if (is_vcs_name(ename)) {
-                    remove_fail(&st, HMD_REMOVE_NESTED_VCS);
-                    break;
-                }
-                hmd_stat info;
-                if (hmd_stat_child(root_fd, ename, &info) != 0) {
-                    remove_fail(&st, HMD_REMOVE_IO_ERROR);
-                    break;
-                }
-                if (info.mount_id != expected_mount_id || info.device != expected_device) {
-                    remove_keep_special(&st);
-                    continue;
-                }
-                if (S_ISDIR(info.mode)) {
-                    if (st.top_count == top_cap) {
-                        size_t next_cap = top_cap ? top_cap * 2 : 32;
-                        char **g_names = (char **)realloc(st.top_subdirs, next_cap * sizeof(char *));
-                        uint64_t *g_inos = (uint64_t *)realloc(st.top_inodes, next_cap * sizeof(uint64_t));
-                        int64_t *g_bytes = (int64_t *)realloc(st.top_bytes, next_cap * sizeof(int64_t));
-                        if (!g_names || !g_inos || !g_bytes) {
-                            if (g_names) st.top_subdirs = g_names;
-                            if (g_inos) st.top_inodes = g_inos;
-                            if (g_bytes) st.top_bytes = g_bytes;
-                            remove_fail(&st, HMD_REMOVE_IO_ERROR);
-                            break;
-                        }
-                        st.top_subdirs = g_names;
-                        st.top_inodes = g_inos;
-                        st.top_bytes = g_bytes;
-                        top_cap = next_cap;
-                    }
-                    char *copy = strdup(ename);
-                    if (!copy) {
-                        remove_fail(&st, HMD_REMOVE_IO_ERROR);
-                        break;
-                    }
-                    st.top_subdirs[st.top_count] = copy;
-                    st.top_inodes[st.top_count] = info.inode;
-                    st.top_bytes[st.top_count] = hmd_stat_alloc_bytes(&info);
-                    st.top_count++;
-                } else if (S_ISREG(info.mode) || S_ISLNK(info.mode)) {
-                    if (unlinkat(root_fd, ename, 0) != 0) {
-                        remove_fail_errno(&st);
-                        break;
-                    }
-                    st.total_bytes = add_clamped_i64(st.total_bytes, remove_count(&st, hmd_stat_alloc_bytes(&info)));
-                } else {
-                    remove_keep_special(&st);
-                }
-            }
-            closedir(dir);
+            remove_leave(st, errno);
         }
     }
-
-    if (st.stop_reason == HMD_REMOVE_OK && st.top_count > 0) {
-        int nworkers = max_threads;
-        if ((size_t)nworkers > st.top_count) nworkers = (int)st.top_count;
-        if (nworkers <= 1) {
-            remove_worker(&st);
-        } else {
-            pthread_t threads[8];
-            int spawned = 0;
-            for (int i = 0; i < nworkers - 1; i++) {
-                if (pthread_create(&threads[spawned], NULL, remove_worker, &st) == 0) {
-                    spawned++;
-                }
-            }
-            remove_worker(&st);
-            for (int i = 0; i < spawned; i++) pthread_join(threads[i], NULL);
-        }
-    }
-
-    for (size_t i = 0; i < st.top_count; i++) free(st.top_subdirs[i]);
-    free(st.top_subdirs);
-    free(st.top_inodes);
-    free(st.top_bytes);
-
-    if (st.stop_reason == HMD_REMOVE_OK) {
-        hmd_stat after_st;
-        if (hmd_stat_child(parent_fd, name, &after_st) != 0 ||
-            after_st.device != expected_device ||
-            after_st.mount_id != expected_mount_id ||
-            after_st.inode != expected_inode ||
-            (st.kept_repositories + st.kept_special == 0 && !dir_is_empty(root_fd))) {
-            st.stop_reason = HMD_REMOVE_REPLACED;
-        }
-    }
-
     close(root_fd);
 
-    if (st.stop_reason == HMD_REMOVE_OK && st.kept_repositories + st.kept_special == 0) {
-        if (unlinkat(parent_fd, name, AT_REMOVEDIR) != 0) {
-            st.stop_reason = (errno == EACCES || errno == EPERM) ? HMD_REMOVE_PERMISSION : HMD_REMOVE_IO_ERROR;
-        } else {
-            st.total_bytes = add_clamped_i64(st.total_bytes, remove_count(&st, hmd_stat_alloc_bytes(&root_st)));
+    if (rest == 0) {
+        hmd_stat after_st;
+        if (hmd_stat_child(parent_fd, name, &after_st) == 0 &&
+            after_st.device == expected_device &&
+            after_st.mount_id == expected_mount_id &&
+            after_st.inode == expected_inode) {
+            if (unlinkat(parent_fd, name, AT_REMOVEDIR) == 0) {
+                st->total_bytes = add_clamped_i64(st->total_bytes, remove_count(st, hmd_stat_alloc_bytes(&root_st)));
+            } else if (errno != ENOENT) {
+                remove_leave(st, errno);
+            }
         }
     }
-
     close(parent_fd);
-    pthread_mutex_destroy(&st.lock);
 
-    if (out_bytes) *out_bytes = st.total_bytes;
-    if (out_kept_repositories) *out_kept_repositories = st.kept_repositories;
-    if (out_kept_special) *out_kept_special = st.kept_special;
-    if (out_reason) *out_reason = st.stop_reason;
-    if (st.stop_reason == HMD_REMOVE_CANCELLED) return -2;
-    return st.stop_reason == HMD_REMOVE_OK ? 0 : -1;
+    int stop_reason = st->stop_reason;
+    if (out_bytes) *out_bytes = st->total_bytes;
+    if (out_kept_repositories) *out_kept_repositories = st->kept_repositories;
+    if (out_kept_special) *out_kept_special = st->kept_special;
+    if (out_left_changed) *out_left_changed = st->left_changed;
+    if (out_left_locked) *out_left_locked = st->left_locked;
+    if (out_reason) *out_reason = stop_reason;
+    pthread_cond_destroy(&st->wake);
+    pthread_mutex_destroy(&st->lock);
+    free(st);
+    return stop_reason == HMD_REMOVE_CANCELLED ? -2 : 0;
 }

@@ -305,29 +305,101 @@ final class FastFilesystemTests: XCTestCase {
   }
 
   #if canImport(Darwin)
-  func testRemoveTreeNamesAPermissionProblem() throws {
+  func testRemoveTreeLeavesALockedFileAndDeletesTheRest() throws {
     let root = try makeTempDir()
     let target = root.appendingPathComponent("target", isDirectory: true)
-    let locked = target.appendingPathComponent("locked.bin")
+    let locked = target.appendingPathComponent("debug/locked.bin")
     defer {
       _ = chflags(locked.path, 0)
       try? FileManager.default.removeItem(at: root)
     }
-    try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+    try FileManager.default.createDirectory(
+      at: target.appendingPathComponent("debug/deps"), withIntermediateDirectories: true)
     try Data(repeating: 3, count: 1024).write(to: locked)
+    for name in ["debug/a.o", "debug/deps/b.o", "c.o"] {
+      try Data(repeating: 1, count: 4096).write(to: target.appendingPathComponent(name))
+    }
     // The user-immutable flag is what Finder's "Locked" checkbox sets.
     XCTAssertEqual(chflags(locked.path, UInt32(UF_IMMUTABLE)), 0)
 
     let info = identity(of: target)
-    XCTAssertThrowsError(try FastFilesystem.removeTree(
+    let removal = try FastFilesystem.removeTree(
       parentPath: root.path, name: "target", expectedDevice: info.device,
       expectedMountID: info.mount_id, expectedInode: info.inode, maxThreads: 2)
-    ) { error in
-      XCTAssertEqual(error as? FastFilesystem.RemovalFailureReason, .permissionDenied)
-    }
-    XCTAssertTrue(FileManager.default.fileExists(atPath: locked.path))
+
+    XCTAssertEqual(removal.leftLocked, 1)
+    XCTAssertGreaterThanOrEqual(removal.removedBytes, 3 * 4096)
+    XCTAssertEqual(try FileManager.default.subpathsOfDirectory(atPath: target.path).sorted(), ["debug", "debug/locked.bin"])
   }
   #endif
+
+  func testRemoveTreeGoesOnWhileABuildWritesToTheFolder() throws {
+    let root = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let target = root.appendingPathComponent("target", isDirectory: true)
+    var existing: [URL] = []
+    for crate in 0..<40 {
+      let folder = target.appendingPathComponent("debug/incremental/crate-\(crate)/session")
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      for unit in 0..<60 {
+        let file = folder.appendingPathComponent("unit-\(unit).o")
+        try Data(repeating: 1, count: 4096).write(to: file)
+        existing.append(file)
+      }
+    }
+
+    // The build: it creates, replaces and deletes files all over the tree until told to stop.
+    let stop = DispatchSemaphore(value: 0)
+    let stopped = DispatchSemaphore(value: 0)
+    let build = Thread {
+      var round = 0
+      while stop.wait(timeout: .now()) == .timedOut {
+        round += 1
+        let folder = target.appendingPathComponent("debug/incremental/crate-\(round % 40)/session")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        let file = folder.appendingPathComponent("new-\(round).o")
+        try? Data(repeating: 2, count: 4096).write(to: file)
+        if round % 3 == 0 { try? FileManager.default.removeItem(at: file) }
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent("unit-\(round % 60).o"))
+      }
+      stopped.signal()
+    }
+    build.start()
+    defer {
+      stop.signal()
+      stopped.wait()
+    }
+
+    let info = identity(of: target)
+    let removal = try FastFilesystem.removeTree(
+      parentPath: root.path, name: "target", expectedDevice: info.device,
+      expectedMountID: info.mount_id, expectedInode: info.inode, maxThreads: 8)
+
+    XCTAssertGreaterThanOrEqual(removal.removedBytes, Int64(40 * 60 * 4096) * 9 / 10)
+    XCTAssertEqual(existing.filter { FileManager.default.fileExists(atPath: $0.path) }, [])
+  }
+
+  func testRemoveTreeDeletesATreeWithEverythingUnderOneFolder() throws {
+    let root = try makeTempDir()
+    defer { try? FileManager.default.removeItem(at: root) }
+    let target = root.appendingPathComponent("target", isDirectory: true)
+    for crate in 0..<30 {
+      let folder = target.appendingPathComponent("debug/deep/er/crate-\(crate)/a/b")
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      for unit in 0..<20 {
+        try Data(repeating: 1, count: 4096).write(to: folder.appendingPathComponent("unit-\(unit).o"))
+      }
+    }
+
+    let info = identity(of: target)
+    let removal = try FastFilesystem.removeTree(
+      parentPath: root.path, name: "target", expectedDevice: info.device,
+      expectedMountID: info.mount_id, expectedInode: info.inode, maxThreads: 8)
+
+    XCTAssertEqual(removal.leftChanged, 0)
+    XCTAssertGreaterThanOrEqual(removal.removedBytes, Int64(30 * 20 * 4096))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
+  }
 
   func testMeasureReportsTheNewestWriteInsideTheTree() throws {
     let root = FileManager.default.temporaryDirectory.appendingPathComponent("hemdiff-newest-\(UUID().uuidString)")

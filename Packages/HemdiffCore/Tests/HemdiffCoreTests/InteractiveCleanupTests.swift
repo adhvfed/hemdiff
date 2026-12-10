@@ -385,21 +385,6 @@ final class InteractiveCleanupTests: XCTestCase {
     XCTAssertTrue(result.failures.isEmpty)
   }
 
-  func testDeleteNowDoesNotDeleteAFolderThatWasReplacedSinceTheScan() throws {
-    let (home, artifact) = try fixture()
-    defer { try? FileManager.default.removeItem(at: home) }
-    try FileManager.default.moveItem(at: artifact.url, to: home.appendingPathComponent("original"))
-    try FileManager.default.createDirectory(at: artifact.url, withIntermediateDirectories: true)
-    let replacement = artifact.url.appendingPathComponent("keep")
-    try Data("replacement".utf8).write(to: replacement)
-    let service = InteractiveCleanup(
-      coordinationDirectory: home.appendingPathComponent("coordination"))
-    let result = service.deleteNow([artifact])
-    XCTAssertTrue(result.reclaimedIDs.isEmpty)
-    XCTAssertNotNil(result.failures[artifact.id])
-    XCTAssertTrue(FileManager.default.fileExists(atPath: replacement.path))
-  }
-
   func testDeleteNowStopsBeforeTheNextFolderWhenCancelled() throws {
     let (home, first) = try fixture()
     defer { try? FileManager.default.removeItem(at: home) }
@@ -532,12 +517,17 @@ final class InteractiveCleanupTests: XCTestCase {
     let (home, inUse) = try fixture()
     defer { try? FileManager.default.removeItem(at: home) }
     let old = try nodeModules(in: inUse.projectURL)
-    let written = try deepFile(in: inUse.url)
+    let written = inUse.url.appendingPathComponent("debug/deps/unit.o")
+    try FileManager.default.createDirectory(
+      at: written.deletingLastPathComponent(), withIntermediateDirectories: true)
+    try Data("object".utf8).write(to: written)
     try age(inUse.url, by: 3 * 3_600)
     try age(old.url, by: 3 * 3_600)
-    // A build wrote one file far down in the folder five minutes ago.
-    try FileManager.default.setAttributes(
-      [.modificationDate: Date().addingTimeInterval(-300)], ofItemAtPath: written.path)
+    // A build created that file five minutes ago, which gave its folder that date.
+    for path in [written.path, written.deletingLastPathComponent().path] {
+      try FileManager.default.setAttributes(
+        [.modificationDate: Date().addingTimeInterval(-300)], ofItemAtPath: path)
+    }
     let service = InteractiveCleanup(
       coordinationDirectory: home.appendingPathComponent("coordination"))
 
@@ -561,46 +551,7 @@ final class InteractiveCleanupTests: XCTestCase {
     XCTAssertEqual(service.deleteNow([artifact]).reclaimedIDs, [artifact.id])
   }
 
-  func testAFreshWriteCheckStillNoticesANewFileNearTheTop() throws {
-    let (home, artifact) = try fixture()
-    defer { try? FileManager.default.removeItem(at: home) }
-    try age(artifact.url, by: 3 * 3_600)
-    let check = try RecentWrites.check(artifact.url)
-    XCTAssertEqual(try XCTUnwrap(check.newestWrite).timeIntervalSinceNow, -3 * 3_600, accuracy: 5)
-    // A build starts after the check and creates a file two levels down.
-    let started = artifact.url.appendingPathComponent("debug/deps")
-    try FileManager.default.createDirectory(at: started, withIntermediateDirectories: true)
-    try Data("new".utf8).write(to: started.appendingPathComponent("unit.o"))
-    let service = InteractiveCleanup(
-      coordinationDirectory: home.appendingPathComponent("coordination"))
-
-    let result = service.deleteNow([artifact], minimumAge: 30 * 60, writeChecks: [artifact.id: check])
-
-    XCTAssertNotNil(result.leftInUse[artifact.id])
-    XCTAssertTrue(FileManager.default.fileExists(atPath: started.appendingPathComponent("unit.o").path))
-  }
-
-  func testAnOldWriteCheckIsNotTrusted() throws {
-    let (home, artifact) = try fixture()
-    defer { try? FileManager.default.removeItem(at: home) }
-    let written = try deepFile(in: artifact.url)
-    try age(artifact.url, by: 3 * 3_600)
-    try FileManager.default.setAttributes(
-      [.modificationDate: Date().addingTimeInterval(-60)], ofItemAtPath: written.path)
-    // This check is a minute old and says that nothing was written for three hours.
-    let outdated = WriteCheck(
-      checkedAt: Date().addingTimeInterval(-60), newestWrite: Date().addingTimeInterval(-3 * 3_600))
-    let service = InteractiveCleanup(
-      coordinationDirectory: home.appendingPathComponent("coordination"))
-
-    let result = service.deleteNow(
-      [artifact], minimumAge: 30 * 60, writeChecks: [artifact.id: outdated])
-
-    XCTAssertNotNil(result.leftInUse[artifact.id])
-    XCTAssertTrue(FileManager.default.fileExists(atPath: written.path))
-  }
-
-  func testAFreshWriteCheckOfAnOldFolderLetsItBeDeleted() throws {
+  func testDeleteNowDeletesAnOldFolderWhenAMinimumAgeIsGiven() throws {
     let (home, artifact) = try fixture()
     defer { try? FileManager.default.removeItem(at: home) }
     _ = try deepFile(in: artifact.url)
@@ -608,10 +559,71 @@ final class InteractiveCleanupTests: XCTestCase {
     let service = InteractiveCleanup(
       coordinationDirectory: home.appendingPathComponent("coordination"))
 
-    let result = service.deleteNow(
-      [artifact], minimumAge: 30 * 60, writeChecks: [artifact.id: try RecentWrites.check(artifact.url)])
+    XCTAssertEqual(service.deleteNow([artifact], minimumAge: 30 * 60).reclaimedIDs, [artifact.id])
+  }
+
+  // MARK: Folders that changed since the scan
+
+  func testDeleteNowDeletesAFolderThatWasBuiltAgainSinceTheScan() throws {
+    let (home, scanned) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    // Something deleted the folder after the scan, and a build created it again.
+    let rebuilt = scanned.projectURL.appendingPathComponent("rebuilt")
+    try FileManager.default.createDirectory(at: rebuilt, withIntermediateDirectories: true)
+    try Data("new output".utf8).write(to: rebuilt.appendingPathComponent("output"))
+    try FileManager.default.removeItem(at: scanned.url)
+    try FileManager.default.moveItem(at: rebuilt, to: scanned.url)
+    XCTAssertNotEqual(try ArtifactFileIdentity.capture(at: scanned.url), scanned.fileIdentity)
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+
+    let result = service.deleteNow([scanned])
+
+    XCTAssertEqual(result.reclaimedIDs, [scanned.id])
+    XCTAssertTrue(result.failures.isEmpty)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: scanned.path))
+  }
+
+  func testDeleteNowGoesOnWhileABuildWritesToTheFolder() throws {
+    let (home, artifact) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    var existing: [URL] = []
+    for crate in 0..<30 {
+      let folder = artifact.url.appendingPathComponent("debug/incremental/crate-\(crate)")
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      for unit in 0..<50 {
+        let file = folder.appendingPathComponent("unit-\(unit).o")
+        try Data(repeating: 1, count: 4096).write(to: file)
+        existing.append(file)
+      }
+    }
+    let stop = DispatchSemaphore(value: 0)
+    let stopped = DispatchSemaphore(value: 0)
+    let build = Thread {
+      var round = 0
+      while stop.wait(timeout: .now()) == .timedOut {
+        round += 1
+        let folder = artifact.url.appendingPathComponent("debug/incremental/crate-\(round % 30)")
+        try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try? Data(repeating: 2, count: 4096).write(to: folder.appendingPathComponent("new-\(round).o"))
+        try? FileManager.default.removeItem(at: folder.appendingPathComponent("unit-\(round % 50).o"))
+      }
+      stopped.signal()
+    }
+    build.start()
+    defer {
+      stop.signal()
+      stopped.wait()
+    }
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+
+    let result = service.deleteNow([artifact])
 
     XCTAssertEqual(result.reclaimedIDs, [artifact.id])
+    XCTAssertTrue(result.failures.isEmpty, "\(result.failures)")
+    XCTAssertGreaterThanOrEqual(result.reclaimedBytes, Int64(30 * 50 * 4096) * 9 / 10)
+    XCTAssertEqual(existing.filter { FileManager.default.fileExists(atPath: $0.path) }, [])
   }
 
   func testAgeText() {

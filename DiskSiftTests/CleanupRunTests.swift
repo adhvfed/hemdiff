@@ -29,8 +29,7 @@ final class CleanupRunTests: XCTestCase {
 
         model.requestCleanupOfSelection()
         XCTAssertEqual(model.review?.artifacts, [artifact])
-        let plan = try await model.prepareCleanup([artifact], allowingActiveOutput: true)
-        await model.delete(plan, worktrees: [])
+        await model.delete([artifact], worktrees: [])
 
         let run = try XCTUnwrap(model.run)
         XCTAssertEqual(run.phase, .finished)
@@ -62,8 +61,7 @@ final class CleanupRunTests: XCTestCase {
         try fixture.store.save(snapshot)
         let model = fixture.model()
 
-        let plan = try await model.prepareCleanup([locked, free], allowingActiveOutput: true)
-        await model.delete(plan, worktrees: [])
+        await model.delete([locked, free], worktrees: [])
 
         let run = try XCTUnwrap(model.run)
         XCTAssertEqual(run.removedCount, 1)
@@ -85,9 +83,8 @@ final class CleanupRunTests: XCTestCase {
         let first = try rustTarget(in: fixture, project: "first")
         let second = try rustTarget(in: fixture, project: "second")
         let model = fixture.model()
-        let plan = try await model.prepareCleanup([first], allowingActiveOutput: true)
 
-        async let running: Void = model.delete(plan, worktrees: [])
+        async let running: Void = model.delete([first], worktrees: [])
         await Task.yield()
         if model.isDeleting {
             model.requestCleanup([second])

@@ -4,7 +4,6 @@ public enum ReclaimValidationError: LocalizedError, Equatable {
     case missing
     case symbolicLink
     case unexpectedPath
-    case changedSinceScan
     case missingProjectMarker
     case missingContainer
 
@@ -13,7 +12,6 @@ public enum ReclaimValidationError: LocalizedError, Equatable {
         case .missing: "The folder no longer exists."
         case .symbolicLink: "Symbolic links can’t be deleted here."
         case .unexpectedPath: "The folder no longer matches the scanned project."
-        case .changedSinceScan: "Folder changed since the scan. Scan again."
         case .missingProjectMarker: "The project marker no longer exists."
         case .missingContainer: "The known storage container no longer exists."
         }
@@ -27,6 +25,12 @@ public struct ArtifactReclaimer: Sendable {
         self.homeDirectory = homeDirectory.standardizedFileURL
     }
 
+    /// Throws unless the folder is build output right now: a real folder, not a link, at the
+    /// path its kind has inside its project, with the project marker next to it. For a tool
+    /// cache it must be a child of its known container.
+    ///
+    /// The folder does not have to be the one the scan saw. A build folder that was deleted
+    /// and built again since the scan is still build output.
     public func validate(_ artifact: Artifact) throws {
         guard !PathSafety.hasSymbolicLink(in: artifact.url) else {
             throw ReclaimValidationError.symbolicLink
@@ -58,10 +62,6 @@ public struct ArtifactReclaimer: Sendable {
         let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey])
         guard values.isSymbolicLink != true else {
             throw ReclaimValidationError.symbolicLink
-        }
-
-        guard try ArtifactFileIdentity.capture(at: url) == artifact.fileIdentity else {
-            throw ReclaimValidationError.changedSinceScan
         }
 
         var isProjectDirectory: ObjCBool = false
@@ -118,10 +118,6 @@ public struct ArtifactReclaimer: Sendable {
         let values = try url.resourceValues(forKeys: [.isSymbolicLinkKey])
         guard values.isSymbolicLink != true else {
             throw ReclaimValidationError.symbolicLink
-        }
-
-        guard try ArtifactFileIdentity.capture(at: url) == artifact.fileIdentity else {
-            throw ReclaimValidationError.changedSinceScan
         }
     }
 

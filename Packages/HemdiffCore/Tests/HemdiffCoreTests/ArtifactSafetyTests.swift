@@ -48,7 +48,7 @@ final class ArtifactSafetyTests: XCTestCase {
         XCTAssertFalse(PathSafety.isDirectory(link))
     }
 
-    func testReplacedDirectoryIdentityRejectsReclamation() throws {
+    func testFolderBuiltAgainSinceTheScanIsStillBuildOutput() throws {
         let root = try fixture()
         defer { try? FileManager.default.removeItem(at: root) }
         try Data("{}".utf8).write(to: root.appendingPathComponent("package.json"))
@@ -60,8 +60,24 @@ final class ArtifactSafetyTests: XCTestCase {
         try ArtifactReclaimer().validate(artifact)
         try FileManager.default.moveItem(at: output, to: root.appendingPathComponent("old"))
         try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        XCTAssertNoThrow(try ArtifactReclaimer().validate(artifact))
+    }
+
+    func testFolderReplacedByALinkIsRefused() throws {
+        let root = try fixture()
+        defer { try? FileManager.default.removeItem(at: root) }
+        try Data("{}".utf8).write(to: root.appendingPathComponent("package.json"))
+        let output = root.appendingPathComponent(".next")
+        let elsewhere = root.appendingPathComponent("documents")
+        try FileManager.default.createDirectory(at: output, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: elsewhere, withIntermediateDirectories: true)
+        let artifact = Artifact(kind: .nextBuild, path: output.path, projectPath: root.path,
+                                allocatedBytes: 0, createdAt: nil, modifiedAt: nil,
+                                fileIdentity: try ArtifactFileIdentity.capture(at: output))
+        try FileManager.default.removeItem(at: output)
+        try FileManager.default.createSymbolicLink(at: output, withDestinationURL: elsewhere)
         XCTAssertThrowsError(try ArtifactReclaimer().validate(artifact)) {
-            XCTAssertEqual($0 as? ReclaimValidationError, .changedSinceScan)
+            XCTAssertEqual($0 as? ReclaimValidationError, .symbolicLink)
         }
     }
 }

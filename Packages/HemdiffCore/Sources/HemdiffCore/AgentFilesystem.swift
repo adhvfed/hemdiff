@@ -349,12 +349,17 @@ struct ArtifactFilesystem {
     return removed.addingClamped(expected.allocatedBytes)
   }
 
-  /// Fast interactive override backed by the parallel C remover (`openat(O_NOFOLLOW)` +
+  /// Deletes build output for the app, with the parallel C remover (`openat(O_NOFOLLOW)` +
   /// `unlinkat`). It starts deleting at once: every entry is checked right before its unlink.
-  /// Never follows symlinks or crosses mounts, and stops at a depth over 256 or a replaced root.
-  /// A repository inside the build output (a Git worktree, a cloned test suite) is kept whole
-  /// and everything around it is removed, so one checkout cannot block the whole cleanup.
-  /// A socket, a pipe or a mount is left in place in the same way.
+  /// It never follows a link or crosses a mount.
+  ///
+  /// A build may run in the folder. An entry that the build changes during the delete is left,
+  /// and the rest is deleted. A repository inside the build output (a Git worktree, a cloned
+  /// test suite) is kept whole and everything around it is removed. A socket, a pipe or a
+  /// mount is left in place in the same way.
+  ///
+  /// It throws when the root was replaced since `stamp`, when the root is a repository, and
+  /// when the system refused every entry.
   static func removeActiveFast(
     _ artifact: Artifact,
     stamp: ArtifactStamp,
@@ -366,26 +371,9 @@ struct ArtifactFilesystem {
     }
     let physical = PathSafety.physicalSystemPath(artifact.url)
     let threads = max(1, min(8, ProcessInfo.processInfo.activeProcessorCount))
-
-    func mapReason(_ reason: FastFilesystem.RemovalFailureReason) -> Error {
-      switch reason {
-      case .replaced:
-        return AgentServiceError.refused("Artifact replaced during deletion")
-      case .nestedVCS:
-        return AgentServiceError.refused("This folder is a repository, so it is not build output")
-      case .tooDeep:
-        return AgentServiceError.refused("Build output is nested too deeply to delete")
-      case .ioError:
-        return AgentServiceError.refused("Could not remove artifact directory. A running build may be recreating files.")
-      case .permissionDenied:
-        return AgentServiceError.refused("Some files are locked or owned by another user, so they could not be removed")
-      case .cancelled:
-        return CancellationError()
-      }
-    }
-
+    let removal: FastFilesystem.TreeRemoval
     do {
-      return try FastFilesystem.removeTree(
+      removal = try FastFilesystem.removeTree(
         parentPath: physical.deletingLastPathComponent().path,
         name: physical.lastPathComponent,
         expectedDevice: expected.device,
@@ -396,8 +384,22 @@ struct ArtifactFilesystem {
         cancelled: cancelled
       )
     } catch let reason as FastFilesystem.RemovalFailureReason {
-      throw mapReason(reason)
+      switch reason {
+      case .replaced:
+        throw AgentServiceError.refused("The folder was replaced while the delete started. Try again.")
+      case .nestedVCS:
+        throw AgentServiceError.refused("This folder is a repository, so it is not build output")
+      case .ioError:
+        throw AgentServiceError.refused("The folder could not be opened")
+      case .cancelled:
+        throw CancellationError()
+      }
     }
+    guard removal.removedBytes > 0 || removal.leftLocked == 0 else {
+      throw AgentServiceError.refused(
+        "The files are locked or owned by another user, so they could not be removed")
+    }
+    return removal
   }
 
   /// Rechecks every entry before unlinking it through its open parent descriptor.

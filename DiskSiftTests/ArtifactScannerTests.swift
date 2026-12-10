@@ -138,8 +138,7 @@ final class ArtifactScannerTests: XCTestCase {
             quietInterval: 0,
             coordinationDirectory: home.url.appendingPathComponent("coordination")
         )
-        let plan = try cleanup.prepare([target], allowingActiveOutput: true)
-        let result = cleanup.execute(plan)
+        let result = cleanup.deleteNow([target])
         XCTAssertEqual(result.reclaimedIDs, [target.id], "\(result.failures)")
         XCTAssertFalse(FileManager.default.fileExists(atPath: target.path))
         for sibling in [

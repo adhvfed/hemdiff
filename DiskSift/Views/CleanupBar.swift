@@ -33,7 +33,7 @@ struct CleanupBar: View {
                 } else {
                     Text("\(model.selectedCount) checked · \(ByteText.compact(model.selectedBytes))")
                         .font(.callout.weight(.semibold)).monospacedDigit()
-                    Text("Stop running builds and dev servers before you delete.")
+                    Text("A build that runs now will fail, and the next build takes longer.")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
@@ -51,18 +51,12 @@ struct CleanupBar: View {
     }
 }
 
-/// The question before anything is deleted. It lists every folder and checks that each
-/// one is still what the scan found.
+/// The question before anything is deleted. It lists every folder.
 struct CleanupConfirmation: View {
     let review: CleanupReview
     @EnvironmentObject private var model: AppModel
-    @State private var plan: InteractiveCleanupPlan?
-    @State private var error: String?
 
-    private var bytes: Int64 {
-        (plan?.estimatedBytes ?? review.artifacts.reduce(0) { $0 + $1.allocatedBytes })
-            + review.worktrees.reduce(0) { $0 + $1.allocatedBytes }
-    }
+    private var bytes: Int64 { review.bytes }
 
     private var title: String {
         let folders = review.artifacts.count
@@ -72,12 +66,6 @@ struct CleanupConfirmation: View {
         if worktrees == 0 { return "Delete \(folderText)?" }
         if folders == 0 { return "Remove \(worktreeText)?" }
         return "Delete \(folderText) and remove \(worktreeText)?"
-    }
-
-    private var isReady: Bool {
-        guard !review.artifacts.isEmpty else { return true }
-        guard let plan else { return false }
-        return plan.skippedArtifactCount < review.artifacts.count || !review.worktrees.isEmpty
     }
 
     var body: some View {
@@ -102,43 +90,20 @@ struct CleanupConfirmation: View {
                 if !review.worktrees.isEmpty {
                     Text("Worktrees are removed with git worktree remove. Branches and commits stay in the repository.")
                 }
-                if let plan, plan.skippedArtifactCount > 0 {
-                    Text("\(plan.skippedArtifactCount) \(plan.skippedArtifactCount == 1 ? "folder has" : "folders have") changed since the scan and will be skipped.")
-                }
             }
             .font(.caption).foregroundStyle(.secondary).lineLimit(2)
 
-            if let error {
-                Text(error).font(.caption).foregroundStyle(DiskSiftTheme.danger).lineLimit(3).textSelection(.enabled)
-            }
             HStack(spacing: 10) {
-                if !review.artifacts.isEmpty && plan == nil && error == nil {
-                    ProgressView().controlSize(.small)
-                    Text("Checking the folders…").font(.caption).foregroundStyle(.secondary)
-                }
                 Spacer()
                 Button("Cancel") { model.cancelCleanupReview() }
                     .keyboardShortcut(.cancelAction)
                 Button("Delete Permanently", role: .destructive) {
-                    let plan = plan
-                    let worktrees = review.worktrees
+                    let review = review
                     let clickedAt = ClickTime.current
-                    Task { await model.delete(plan, worktrees: worktrees, clickedAt: clickedAt) }
+                    Task { await model.delete(review.artifacts, worktrees: review.worktrees, clickedAt: clickedAt) }
                 }
                 .buttonStyle(HemdiffButtonStyle(emphasis: .destructive))
-                .disabled(!isReady || model.isCleanupBlocked)
-            }
-        }
-        .task(id: review.artifacts.map(\.id)) {
-            plan = nil
-            error = nil
-            guard !review.artifacts.isEmpty else { return }
-            do {
-                let prepared = try await model.prepareCleanup(review.artifacts, allowingActiveOutput: true)
-                try Task.checkCancellation()
-                plan = prepared
-            } catch is CancellationError {} catch {
-                self.error = error.localizedDescription
+                .disabled(model.isCleanupBlocked)
             }
         }
     }
@@ -276,9 +241,20 @@ struct CleanupRunStatus: View {
             parts.append("\(run.failures.count) of \(run.itemCount) could not be deleted")
         }
         if run.leftInUse > 0 {
+            let age = AgeText.long(model.minimumAge)
             parts.append(run.leftInUse == 1
-                ? "left 1 folder that is in use"
-                : "left \(run.leftInUse) folders that are in use")
+                ? "kept 1 folder that was written to less than \(age) ago"
+                : "kept \(run.leftInUse) folders that were written to less than \(age) ago")
+        }
+        if run.leftChanged > 0 {
+            parts.append(run.leftChanged == 1
+                ? "1 file stayed, because a build wrote it during the delete"
+                : "\(run.leftChanged) files stayed, because a build wrote them during the delete")
+        }
+        if run.leftLocked > 0 {
+            parts.append(run.leftLocked == 1
+                ? "1 file is locked or belongs to another user"
+                : "\(run.leftLocked) files are locked or belong to another user")
         }
         if run.keptRepositories > 0 {
             parts.append(run.keptRepositories == 1

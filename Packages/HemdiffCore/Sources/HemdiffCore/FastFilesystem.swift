@@ -127,14 +127,14 @@ public enum FastFilesystem {
     )
   }
 
-  /// Why `removeTree` stopped.
+  /// Why `removeTree` did not start, or stopped.
   public enum RemovalFailureReason: Int32, Error, Equatable, Sendable {
+    /// The root is not the folder that was expected.
     case replaced = 1
+    /// The root holds `.git`, `.hg` or `.svn`, so it is a repository.
     case nestedVCS = 2
-    case tooDeep = 4
     case ioError = 5
     case cancelled = 6
-    case permissionDenied = 7
   }
 
   /// Bytes removed so far by a running `removeTree`. Another thread can read it while
@@ -152,13 +152,29 @@ public enum FastFilesystem {
     public var removedBytes: Int64 { hmd_load_i64(counter) }
   }
 
-  /// What `removeTree` did. With something kept, the tree still exists and holds
-  /// only those repositories and the folders that lead to them.
+  /// What `removeTree` did. With something kept or left, the tree still exists and holds
+  /// only that and the folders that lead to it.
   public struct TreeRemoval: Equatable, Sendable {
     public let removedBytes: Int64
     public let keptRepositories: Int
     /// Sockets, pipes, devices and mounts found in the tree. They are never unlinked.
     public let keptSpecialFiles: Int
+    /// Entries that could not be removed because something changed them during the removal.
+    /// A build that runs in the folder does that.
+    public let leftChanged: Int
+    /// Entries that the system refused to remove: locked, or owned by another user.
+    public let leftLocked: Int
+
+    public init(
+      removedBytes: Int64, keptRepositories: Int = 0, keptSpecialFiles: Int = 0,
+      leftChanged: Int = 0, leftLocked: Int = 0
+    ) {
+      self.removedBytes = removedBytes
+      self.keptRepositories = keptRepositories
+      self.keptSpecialFiles = keptSpecialFiles
+      self.leftChanged = leftChanged
+      self.leftLocked = leftLocked
+    }
   }
 
   /// Parallel C no-follow tree remover (`openat(O_NOFOLLOW)` + `unlinkat`). It checks the
@@ -167,8 +183,11 @@ public enum FastFilesystem {
   ///
   /// A root that holds `.git`/`.hg`/`.svn` is refused with every file in place. A folder
   /// below the root that holds one is a repository and is kept whole. A socket, a pipe, a
-  /// device or a mount is left in place and everything around it is removed. A depth over
-  /// 256 stops the removal: entries deleted before that point stay deleted.
+  /// device or a mount is left in place and everything around it is removed.
+  ///
+  /// An entry that changes during the removal does not stop it. A build that runs in the
+  /// folder creates and deletes files all the time. Such an entry is left and counted in
+  /// the result, and so is one that the system refuses to remove.
   public static func removeTree(
     parentPath: String,
     name: String,
@@ -183,6 +202,8 @@ public enum FastFilesystem {
     var removedBytes: Int64 = 0
     var keptRepositories: Int32 = 0
     var keptSpecialFiles: Int32 = 0
+    var leftChanged: Int32 = 0
+    var leftLocked: Int32 = 0
     var rawReason: Int32 = 0
     let status: Int32 = withoutActuallyEscaping(cancelled) { escapingCancel in
       let box = CancellationBox(escapingCancel)
@@ -202,6 +223,8 @@ public enum FastFilesystem {
               &removedBytes,
               &keptRepositories,
               &keptSpecialFiles,
+              &leftChanged,
+              &leftLocked,
               progress?.counter,
               &rawReason
             )
@@ -212,7 +235,8 @@ public enum FastFilesystem {
     if status == 0 {
       return TreeRemoval(
         removedBytes: removedBytes, keptRepositories: Int(keptRepositories),
-        keptSpecialFiles: Int(keptSpecialFiles))
+        keptSpecialFiles: Int(keptSpecialFiles), leftChanged: Int(leftChanged),
+        leftLocked: Int(leftLocked))
     }
     if status == -2 || rawReason == Int32(HMD_REMOVE_CANCELLED.rawValue) {
       throw CancellationError()
@@ -220,4 +244,3 @@ public enum FastFilesystem {
     throw RemovalFailureReason(rawValue: rawReason) ?? .ioError
   }
 }
-

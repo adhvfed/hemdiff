@@ -152,7 +152,7 @@ final class KnownContainerTests: XCTestCase {
     assertRefused(artifact, .symbolicLink)
   }
 
-  func testRefusesChildReplacedSinceScan() throws {
+  func testAcceptsCacheCreatedAgainSinceScan() throws {
     let child = try artifact(.packageCache, at: ".cargo/registry/cache")
     // The new folder exists before the old one goes, so the two cannot have the same file
     // number. Linux gives the number of a removed folder to the next one created.
@@ -160,7 +160,7 @@ final class KnownContainerTests: XCTestCase {
     try FileManager.default.createDirectory(at: replacement, withIntermediateDirectories: true)
     try FileManager.default.removeItem(at: child.url)
     try FileManager.default.moveItem(at: replacement, to: child.url)
-    assertRefused(child, .changedSinceScan)
+    XCTAssertNoThrow(try ArtifactReclaimer(homeDirectory: home).validate(child))
   }
 
   func testAppCleanupDeletesOneCacheAndKeepsItsSiblings() throws {

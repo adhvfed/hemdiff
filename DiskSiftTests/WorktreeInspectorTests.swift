@@ -387,7 +387,7 @@ final class WorktreeCleanupTests: XCTestCase {
         defer { app.remove() }
         let model = app.model(worktreeInspector: inspector)
 
-        async let cleanup: Void = model.delete(nil, worktrees: listed)
+        async let cleanup: Void = model.delete([], worktrees: listed)
         while model.run?.currentPath != first.path, model.run?.phase != .finished {
             try await Task.sleep(for: .milliseconds(1))
         }

@@ -30,7 +30,6 @@ final class AppModel: ObservableObject {
     /// The cleanup in progress, or the result of the last one until it is dismissed.
     @Published private(set) var run: CleanupRun?
     @Published private(set) var reclaimingArtifactIDs = Set<Artifact.ID>()
-    @Published private(set) var isPreparingCleanup = false
     @Published var isReviewingDeletion = false
 
     // MARK: Worktrees
@@ -56,13 +55,12 @@ final class AppModel: ObservableObject {
 
     /// Background work of any kind. Use it for a spinner, never to refuse an action.
     var isBusy: Bool {
-        isUpdatingInventory || isPreparingCleanup || isScanning || isManagingFiles || isLoadingTrash
-            || isDeleting
+        isUpdatingInventory || isScanning || isManagingFiles || isLoadingTrash || isDeleting
     }
 
     /// Something is being deleted or moved right now, so a second delete has to wait.
     /// A scan does not count: a cleanup stops a running scan and starts it again afterwards.
-    var isCleanupBlocked: Bool { isPreparingCleanup || isManagingFiles || isDeleting }
+    var isCleanupBlocked: Bool { isManagingFiles || isDeleting }
 
     var isDeleting: Bool { run?.phase == .deleting || !reclaimingArtifactIDs.isEmpty }
 
@@ -78,7 +76,6 @@ final class AppModel: ObservableObject {
     private let defaults: UserDefaults
 
     private var inventoryWaiters: [CheckedContinuation<Void, Never>] = []
-    private var cleanupPreparationCount = 0
     private var scanTask: Task<Void, Never>?
     private var volumeTask: Task<Void, Never>?
     private var backgroundScanTask: Task<Void, Never>?
@@ -87,9 +84,6 @@ final class AppModel: ObservableObject {
     /// folder is tracked. Free Space Now deletes such a folder without starting Git.
     private var untrackedProofs: [Artifact.ID: GitIndexStamp] = [:]
     private var isAskingGit = false
-    /// For the folder Free Now starts with: a recent read of every entry in it, which says
-    /// when the folder was last written to. The click then reads only the top of the folder.
-    private var writeChecks: [Artifact.ID: WriteCheck] = [:]
     private var cleanupWorker: Task<ReclaimResult, Never>?
     private var scanGeneration = UUID()
     private var maintainedContentIndex: String?
@@ -176,7 +170,6 @@ final class AppModel: ObservableObject {
         gitAnswerTask = Task { [weak self] in
             while !Task.isCancelled {
                 await self?.askGitAboutUnusedFolders()
-                await self?.checkFirstFolderForWrites()
                 // A commit or `git add` makes the saved answer of that repository unusable.
                 // A round in which every answer still holds only reads file dates.
                 try? await Task.sleep(for: .seconds(10))
@@ -252,9 +245,6 @@ final class AppModel: ObservableObject {
     /// so nobody waits for it.
     func scanIfOutdated(now: Date = Date(), olderThan maxAge: TimeInterval = AppModel.automaticScanInterval) {
         guard scansAutomatically, !isShowingSetup else { return }
-        // With the disk almost full, the window is opened to delete. A scan would compete
-        // with the delete for the disk, and the saved list is enough to start from.
-        if pressure == .critical, !immediateCleanup.isEmpty { return }
         guard !coversCurrentRoots || !snapshot.isFresh(at: now, maxAge: maxAge) else {
             // The saved list has no worktrees in it. They are checked again on their own.
             if now.timeIntervalSince(worktreesInspectedAt) > Self.automaticScanInterval {
@@ -498,42 +488,16 @@ final class AppModel: ObservableObject {
         guard !plan.isEmpty else { return }
         let service = cleanup
         let proofs = untrackedProofs
-        let checks = writeChecks
         let minimumAge: TimeInterval? = plan.minimumAge > 0 ? plan.minimumAge : nil
-        let now = Date()
-        let queue = plan.queue { folder in
-            guard service.startsWithoutGit(folder, untracked: proofs) else { return false }
-            guard minimumAge != nil else { return true }
-            return checks[folder.id].map { now.timeIntervalSince($0.checkedAt) <= RecentWrites.checkLifetime } ?? false
-        }
+        let queue = plan.queue { service.startsWithoutGit($0, untracked: proofs) }
         await runCleanup(
             of: queue, shownAsWorking: queue, worktrees: [],
             expectedCount: queue.count, expectedBytes: plan.expectedBytes, clickedAt: clickedAt
         ) { progress in
             service.deleteNow(
-                queue, untracked: proofs, minimumAge: minimumAge, writeChecks: checks,
+                queue, untracked: proofs, minimumAge: minimumAge,
                 progress: progress, cancelled: { Task.isCancelled })
         }
-    }
-
-    /// Reads every entry of the folder Free Now would start with, to learn when it was last
-    /// written to. The click then starts without that read. It runs only while the disk is
-    /// short of room, because that is when the button is pressed in a hurry.
-    func checkFirstFolderForWrites() async {
-        let plan = immediateCleanup
-        guard plan.minimumAge > 0, pressure != .fine, !isCleanupBlocked,
-              !ProcessInfo.processInfo.isLowPowerModeEnabled else {
-            writeChecks = [:]
-            return
-        }
-        let service = cleanup
-        let proofs = untrackedProofs
-        guard let first = plan.queue(startingWith: { service.startsWithoutGit($0, untracked: proofs) }).first else {
-            writeChecks = [:]
-            return
-        }
-        let check = await Task.detached(priority: .utility) { try? RecentWrites.check(first.url) }.value
-        writeChecks = check.map { [first.id: $0] } ?? [:]
     }
 
     /// Asks Git ahead of time about the folders Free Space Now would delete, so the click
@@ -556,43 +520,19 @@ final class AppModel: ObservableObject {
         Set(NSWorkspace.shared.runningApplications.compactMap(\.bundleIdentifier))
     }
 
-    func prepareCleanup(_ artifacts: [Artifact], allowingActiveOutput: Bool = false) async throws -> InteractiveCleanupPlan {
-        guard !isManagingFiles, !isDeleting else {
-            throw AgentServiceError.refused("Wait for the current cleanup to finish.")
-        }
-        // The confirmation can restart its check before the cancelled one has exited.
-        // Both only read, so the new one must not be refused because of the old one.
-        cleanupPreparationCount += 1
-        isPreparingCleanup = true
-        defer {
-            cleanupPreparationCount -= 1
-            isPreparingCleanup = cleanupPreparationCount > 0
-        }
-        let service = cleanup
-        let worker = Task.detached(priority: .userInitiated) {
-            try service.prepare(artifacts, allowingActiveOutput: allowingActiveOutput, cancelled: { Task.isCancelled })
-        }
-        return try await withTaskCancellationHandler {
-            try await worker.value
-        } onCancel: { worker.cancel() }
-    }
-
     // MARK: - Cleanup run
 
-    func reclaimReviewed(_ plan: InteractiveCleanupPlan) async {
-        await delete(plan, worktrees: [])
-    }
-
-    /// Deletes the confirmed folders and removes the confirmed worktrees.
+    /// Deletes the confirmed folders and removes the confirmed worktrees. The folders were
+    /// chosen one by one, so their age is not looked at.
     func delete(
-        _ plan: InteractiveCleanupPlan?, worktrees confirmedWorktrees: [Worktree], clickedAt: TimeInterval? = nil
+        _ artifacts: [Artifact], worktrees confirmedWorktrees: [Worktree], clickedAt: TimeInterval? = nil
     ) async {
-        let artifacts = plan?.artifacts ?? []
         let service = cleanup
+        let proofs = untrackedProofs
         var deleteFolders: (@Sendable (CleanupProgress) -> ReclaimResult)?
-        if let plan {
+        if !artifacts.isEmpty {
             deleteFolders = { progress in
-                service.execute(plan, progress: progress, cancelled: { Task.isCancelled })
+                service.deleteNow(artifacts, untracked: proofs, progress: progress, cancelled: { Task.isCancelled })
             }
         }
         await runCleanup(
@@ -655,6 +595,8 @@ final class AppModel: ObservableObject {
                 }
             }
             current.leftInUse = result.leftInUse.count
+            current.leftChanged = result.leftChanged
+            current.leftLocked = result.leftLocked
             // The list learns the new date, so the folder moves to where the age scale puts it.
             snapshot.artifacts = snapshot.artifacts.map { artifact in
                 guard let written = result.leftInUse[artifact.id] else { return artifact }

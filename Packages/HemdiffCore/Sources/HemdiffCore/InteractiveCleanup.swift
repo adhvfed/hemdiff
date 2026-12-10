@@ -217,21 +217,25 @@ public struct InteractiveCleanup: Sendable {
     return GitIndexStamp.current(forFolderAt: artifact.projectURL) == proof
   }
 
-  /// Deletes folders one after another without a review, starting with the first one at once.
+  /// Deletes folders one after another, starting with the first one at once. This is what
+  /// every delete button of the app calls.
   ///
-  /// Each folder gets the checks of a reviewed cleanup right before it is deleted, so
-  /// nothing is inspected up front. `shouldDelete` is asked before each folder. A folder
-  /// it declines is left alone and is in neither the removed nor the failed set.
+  /// Each folder is checked right before it is deleted, so nothing is inspected up front: it
+  /// must be build output at that moment, with no file that Git tracks. It does not have to
+  /// be unchanged since the scan. A folder that is already gone counts as deleted. A build
+  /// that writes to a folder during the delete does not stop it: see `leftChanged`.
+  ///
+  /// `shouldDelete` is asked before each folder. A folder it declines is left alone and is
+  /// in neither the removed nor the failed set.
   ///
   /// `untracked` comes from `untrackedProofs`. For a folder whose proof still holds, the
   /// answer from Git is reused. For every other folder Git is asked again.
   ///
-  /// With `minimumAge`, a folder that something wrote to more recently is left alone and
-  /// reported in `leftInUse`. Every entry of the folder is read to find
-  /// out, unless `writeChecks` holds a check of it that is a few seconds old.
+  /// With `minimumAge`, a folder with a write near its top that is more recent is left alone
+  /// and reported in `leftInUse`.
   public func deleteNow(
     _ artifacts: [Artifact], untracked: [Artifact.ID: GitIndexStamp] = [:],
-    minimumAge: TimeInterval? = nil, writeChecks: [Artifact.ID: WriteCheck] = [:],
+    minimumAge: TimeInterval? = nil,
     progress: CleanupProgress? = nil,
     shouldDelete: (Artifact) -> Bool = { _ in true },
     cancelled: () -> Bool = { false }
@@ -242,6 +246,8 @@ public struct InteractiveCleanup: Sendable {
     var leftInUse: [Artifact.ID: Date] = [:]
     var keptRepositories = 0
     var keptSpecialFiles = 0
+    var leftChanged = 0
+    var leftLocked = 0
     do {
       try CleanupExecutionLock.withLock(at: coordinationDirectory) {
         for artifact in artifacts {
@@ -257,9 +263,7 @@ public struct InteractiveCleanup: Sendable {
           do {
             try validator.validate(artifact)
             if let minimumAge {
-              try RecentWrites.refuseRecentlyWritten(
-                artifact.url, minimumAge: minimumAge, known: writeChecks[artifact.id],
-                cancelled: cancelled)
+              try RecentWrites.refuseRecentlyWritten(artifact.url, minimumAge: minimumAge)
             }
             if !startsWithoutGit(artifact, untracked: untracked) {
               try HostCommand.refuseTracked(artifact, cancelled: cancelled)
@@ -273,6 +277,8 @@ public struct InteractiveCleanup: Sendable {
             bytes = bytes.addingClamped(removal.removedBytes)
             keptRepositories += removal.keptRepositories
             keptSpecialFiles += removal.keptSpecialFiles
+            leftChanged += removal.leftChanged
+            leftLocked += removal.leftLocked
             removed.insert(artifact.id)
             progress?.removed(artifact)
           } catch is CancellationError {
@@ -295,7 +301,8 @@ public struct InteractiveCleanup: Sendable {
     }
     return .init(
       reclaimedIDs: removed, reclaimedBytes: bytes, failures: failures,
-      keptRepositories: keptRepositories, keptSpecialFiles: keptSpecialFiles, leftInUse: leftInUse)
+      keptRepositories: keptRepositories, keptSpecialFiles: keptSpecialFiles, leftInUse: leftInUse,
+      leftChanged: leftChanged, leftLocked: leftLocked)
   }
 
   private static func isGone(_ path: String) -> Bool {

@@ -16,7 +16,8 @@ struct ImmediateCleanup: Equatable {
         0, 10 * 60, 30 * 60, 60 * 60, 3 * 60 * 60, 12 * 60 * 60,
         24 * 60 * 60, 3 * 24 * 60 * 60, 7 * 24 * 60 * 60, 30 * 24 * 60 * 60,
     ]
-    static let defaultAge: TimeInterval = 24 * 60 * 60
+    /// Half an hour keeps what a build or an agent works with right now, and lets go of the rest.
+    static let defaultAge: TimeInterval = 30 * 60
 
     /// `appsRunning` holds the bundle identifiers of the open apps. The cache of an open app
     /// is left alone, because the app can misbehave when its cache disappears under it.

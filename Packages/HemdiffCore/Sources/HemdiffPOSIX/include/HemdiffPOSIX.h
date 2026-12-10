@@ -87,6 +87,8 @@ int hmd_remove_tree(const char *parent_path,
                     int64_t *out_bytes,
                     int *out_kept_repositories,
                     int *out_kept_special,
+                    int *out_left_changed,
+                    int *out_left_locked,
                     int64_t *live_bytes,
                     int *out_reason);
 int64_t hmd_load_i64(const int64_t *value);

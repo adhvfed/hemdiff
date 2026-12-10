@@ -45,10 +45,10 @@ final class ImmediateCleanupTests: XCTestCase {
         XCTAssertTrue(ImmediateCleanup(artifacts: [unknown], minimumAge: 10 * 60, now: self.now).isEmpty)
     }
 
-    func testTheDefaultAgeIsOneDay() {
-        let yesterday = folder("a/target", gigabytes: 1, usedDaysAgo: 1.1)
-        let today = folder("b/target", gigabytes: 1, usedDaysAgo: 0.9)
-        XCTAssertEqual(ImmediateCleanup(artifacts: [yesterday, today], now: now).folders, [yesterday])
+    func testTheDefaultAgeIsHalfAnHour() {
+        let fortyMinutes = folder("a/target", gigabytes: 1, usedDaysAgo: 40.0 / (24 * 60))
+        let twentyMinutes = folder("b/target", gigabytes: 1, usedDaysAgo: 20.0 / (24 * 60))
+        XCTAssertEqual(ImmediateCleanup(artifacts: [fortyMinutes, twentyMinutes], now: now).folders, [fortyMinutes])
     }
 
     func testTheQueueStartsWithTheLargestFolderThatCanStartAtOnce() {
@@ -140,7 +140,7 @@ final class FreeSpaceNowTests: XCTestCase {
         let fixture = try ModelFixture()
         defer { fixture.remove() }
         let unused = try target(in: fixture, project: "unused", megabytes: 1, usedDaysAgo: 30)
-        let today = try target(in: fixture, project: "today", megabytes: 1, usedDaysAgo: 0.1)
+        let today = try target(in: fixture, project: "today", megabytes: 1, usedDaysAgo: 10.0 / (24 * 60))
         try save([unused, today], in: fixture)
         let model = fixture.model(volume: disk(freeBytes: 100_000_000_000))
         model.refreshVolume()
@@ -287,7 +287,7 @@ final class FreeSpaceNowTests: XCTestCase {
         XCTAssertNil(model.run)
     }
 
-    func testOpeningTheWindowOnAFullDiskDoesNotStartAScanWhenThereIsSomethingToDelete() async throws {
+    func testOpeningTheWindowOnAFullDiskStillScansAnOutdatedList() async throws {
         let fixture = try ModelFixture()
         defer { fixture.remove() }
         let unused = try target(in: fixture, project: "unused", megabytes: 1, usedDaysAgo: 30)
@@ -297,8 +297,45 @@ final class FreeSpaceNowTests: XCTestCase {
         XCTAssertEqual(model.pressure, .critical)
 
         model.scanIfOutdated()
+        defer { model.cancelScan() }
 
-        XCTAssertFalse(model.isScanning)
+        XCTAssertTrue(model.isScanning, "On a full disk the list must be true, or the delete works from folders that are gone")
+    }
+
+    func testAFolderBuiltAgainSinceTheScanIsDeleted() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let scanned = try target(in: fixture, project: "rebuilt", megabytes: 1, usedDaysAgo: 30)
+        // Something deleted the folder after the scan, and a build created it again.
+        let rebuilt = scanned.projectURL.appendingPathComponent("rebuilt")
+        try FileManager.default.createDirectory(at: rebuilt, withIntermediateDirectories: true)
+        try Data(repeating: 7, count: megabyte).write(to: rebuilt.appendingPathComponent("output"))
+        try FileManager.default.removeItem(at: scanned.url)
+        try FileManager.default.moveItem(at: rebuilt, to: scanned.url)
+        try save([scanned], in: fixture)
+        let model = fixture.model(volume: disk(freeBytes: 100_000_000_000))
+        model.refreshVolume()
+
+        await model.delete([scanned], worktrees: [])
+
+        XCTAssertFalse(FileManager.default.fileExists(atPath: scanned.path))
+        XCTAssertEqual(model.run?.failures, [])
+        XCTAssertEqual(model.run?.removedCount, 1)
+    }
+
+    func testAFolderThatIsAlreadyGoneCountsAsDeleted() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let gone = try target(in: fixture, project: "gone", megabytes: 1, usedDaysAgo: 30)
+        try FileManager.default.removeItem(at: gone.url)
+        try save([gone], in: fixture)
+        let model = fixture.model(volume: disk(freeBytes: 100_000_000_000))
+        model.refreshVolume()
+
+        await model.freeSpaceNow()
+
+        XCTAssertEqual(model.run?.failures, [])
+        XCTAssertTrue(model.snapshot.artifacts.isEmpty)
     }
 }
 

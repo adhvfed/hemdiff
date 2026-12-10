@@ -204,12 +204,19 @@ public struct ReclaimResult: Sendable {
     /// Folders left alone because something wrote to them too recently, each with the
     /// time of that write. They are not failures: the folder is in use.
     public let leftInUse: [Artifact.ID: Date]
+    /// Files and folders that a build changed while its folder was deleted. They stayed.
+    public let leftChanged: Int
+    /// Files and folders that the system refused to delete: locked, or owned by another user.
+    public let leftLocked: Int
 
     public init(
         reclaimedIDs: Set<Artifact.ID>, reclaimedBytes: Int64, failures: [String: String],
-        keptRepositories: Int = 0, keptSpecialFiles: Int = 0, leftInUse: [Artifact.ID: Date] = [:]
+        keptRepositories: Int = 0, keptSpecialFiles: Int = 0, leftInUse: [Artifact.ID: Date] = [:],
+        leftChanged: Int = 0, leftLocked: Int = 0
     ) {
         self.leftInUse = leftInUse
+        self.leftChanged = leftChanged
+        self.leftLocked = leftLocked
         self.reclaimedIDs = reclaimedIDs
         self.reclaimedBytes = reclaimedBytes
         self.failures = failures
