@@ -3,10 +3,15 @@ import Foundation
 /// Host-local artifact service. Root and permission administration belong to the local CLI,
 /// never to an agent-controlled tool. All execution is serialized and journaled.
 public final class AgentArtifactService {
-  private let state: AgentState
-  private let activity: any ArtifactActivityChecking
-  private let quietInterval: TimeInterval
+  let state: AgentState
+  let activity: any ArtifactActivityChecking
+  let quietInterval: TimeInterval
   private let planLifetime: TimeInterval
+  /// Total and free bytes of the volume that holds a path. Tests replace it to describe a disk.
+  var measureVolume: (URL) throws -> (total: Int64, free: Int64) = DiskSpace.measureVolume
+  /// The time that ages of writes are measured against. Tests move it forward, because a
+  /// file's change time cannot be set into the past.
+  var clock: () -> Date = { Date() }
   public init(
     stateDirectory: URL,
     activityChecker: any ArtifactActivityChecking = HostArtifactActivityChecker(),
@@ -32,7 +37,26 @@ public final class AgentArtifactService {
   public func status() throws -> AgentStatus {
     try state.locked {
       let config = try state.configuration()
-      return AgentStatus(version: config.version, hostID: config.hostID, roots: config.roots)
+      return AgentStatus(
+        version: config.version, hostID: config.hostID, roots: config.roots,
+        minimumAge: config.minimumAge)
+    }
+  }
+  /// The longest minimum age the owner can set: 30 days.
+  public static let longestMinimumAge: TimeInterval = 30 * 86_400
+  /// Sets how long build output must go without a write before an agent may delete it.
+  /// Nil removes the setting. Only the owner sets this, from the command line or the app.
+  public func setMinimumAge(_ seconds: TimeInterval?) throws {
+    if let seconds {
+      guard seconds.isFinite, (0...Self.longestMinimumAge).contains(seconds) else {
+        throw AgentServiceError.refused(
+          "The minimum age must be from 0 seconds to 30 days.")
+      }
+    }
+    try state.locked {
+      var config = try state.configuration()
+      config.minimumAge = seconds
+      try state.write(config, to: "configuration.json")
     }
   }
   /// Read access only. Mutation requires a separate explicit grant.
@@ -91,7 +115,7 @@ public final class AgentArtifactService {
     let config = try state.locked { try state.configuration() }
     return try inventory(config: config, cancelled: cancelled)
   }
-  private func inventory(config: AgentConfiguration, cancelled: () -> Bool) throws
+  func inventory(config: AgentConfiguration, cancelled: () -> Bool) throws
     -> ArtifactInventory
   {
     var candidates: [ArtifactCandidate] = []
@@ -177,53 +201,83 @@ public final class AgentArtifactService {
   public func prepare(candidateIDs: [String], cancelled: () -> Bool = { false }) throws
     -> CleanupPlan
   {
+    try prepare(
+      candidateIDs: candidateIDs, requestedAge: 0, activity: activity, cancelled: cancelled)
+  }
+  /// Prepares a plan whose write check uses the largest of `requestedAge`, the service's quiet
+  /// interval and the owner's minimum age.
+  func prepare(
+    candidateIDs: [String], requestedAge: TimeInterval, activity: any ArtifactActivityChecking,
+    cancelled: () -> Bool
+  ) throws -> CleanupPlan {
     try state.locked {
-      guard !candidateIDs.isEmpty, Set(candidateIDs).count == candidateIDs.count else {
-        throw AgentServiceError.refused("Select distinct artifact IDs")
-      }
-      let config = try state.configuration()
-      try state.expirePlans(now: Date())
-      let selected = try candidateIDs.map {
-        try resolveCandidate($0, configuration: config, cancelled: cancelled)
-      }
-      guard Set(selected.map { $0.artifact.path }).count == selected.count else {
-        throw AgentServiceError.refused("Select each artifact path once")
-      }
-      var snapshots: [String: ArtifactStamp] = [:]
-      for candidate in selected {
-        try authorize(candidate, configuration: config)
-        try checkActivity(candidate.artifact, cancelled: cancelled)
-        try HostCommand.refuseTracked(candidate.artifact, cancelled: cancelled)
-        snapshots[candidate.id] = try ArtifactFilesystem.snapshot(
-          candidate.artifact, quietInterval: quietInterval, now: Date(), cancelled: cancelled)
-      }
-      // Hardlink metadata changes across artifacts during unlink. Keep those operations
-      // separate so every artifact is fully revalidated before any mutation begins.
-      var ownersByInode: [String: String] = [:]
-      for (candidateID, snapshot) in snapshots {
-        for node in snapshot.nodes.values where node.regular && node.links > 1 {
-          let inode = "\(node.device):\(node.inode)"
-          if let owner = ownersByInode[inode], owner != candidateID {
-            throw AgentServiceError.refused(
-              "Selected artifacts share hardlinks; prepare and clean them one at a time")
-          }
-          ownersByInode[inode] = candidateID
-        }
-      }
-      let now = Date()
-      let plan = CleanupPlan(
-        id: UUID().uuidString, hostID: config.hostID, createdAt: now,
-        expiresAt: now.addingTimeInterval(planLifetime), candidates: selected,
-        estimatedBytes: selected.reduce(0) { $0 + $1.artifact.allocatedBytes },
-        quietInterval: quietInterval)
+      let (plan, snapshots) = try inspectForPlan(
+        candidateIDs: candidateIDs, requestedAge: requestedAge, activity: activity,
+        cancelled: cancelled)
       try state.write(
         StoredCleanupPlan(plan: plan, snapshots: snapshots), to: plan.id + ".plan.plist")
       return plan
     }
   }
+  /// Runs every check of `prepare` and returns the plan without storing it.
+  /// The caller holds the state lock.
+  func inspectForPlan(
+    candidateIDs: [String], requestedAge: TimeInterval, activity: any ArtifactActivityChecking,
+    cancelled: () -> Bool
+  ) throws -> (CleanupPlan, [String: ArtifactStamp]) {
+    guard !candidateIDs.isEmpty, Set(candidateIDs).count == candidateIDs.count else {
+      throw AgentServiceError.refused("Select distinct artifact IDs")
+    }
+    let config = try state.configuration()
+    try state.expirePlans(now: Date())
+    let selected = try candidateIDs.map {
+      try resolveCandidate($0, configuration: config, cancelled: cancelled)
+    }
+    guard Set(selected.map { $0.artifact.path }).count == selected.count else {
+      throw AgentServiceError.refused("Select each artifact path once")
+    }
+    let requiredAge = max(quietInterval, requestedAge, config.minimumAge ?? 0)
+    var snapshots: [String: ArtifactStamp] = [:]
+    for candidate in selected {
+      try authorize(candidate, configuration: config)
+      try checkActivity(candidate.artifact, activity: activity, cancelled: cancelled)
+      try HostCommand.refuseTracked(candidate.artifact, cancelled: cancelled)
+      snapshots[candidate.id] = try ArtifactFilesystem.snapshot(
+        candidate.artifact, quietInterval: requiredAge, now: clock(), cancelled: cancelled,
+        recentWriteRefusal: recentWriteRefusal(
+          requiredAge: requiredAge, minimumAge: config.minimumAge))
+    }
+    // Hardlink metadata changes across artifacts during unlink. Keep those operations
+    // separate so every artifact is fully revalidated before any mutation begins.
+    var ownersByInode: [String: String] = [:]
+    for (candidateID, snapshot) in snapshots {
+      for node in snapshot.nodes.values where node.regular && node.links > 1 {
+        let inode = "\(node.device):\(node.inode)"
+        if let owner = ownersByInode[inode], owner != candidateID {
+          throw AgentServiceError.refused(
+            "Selected artifacts share hardlinks; prepare and clean them one at a time")
+        }
+        ownersByInode[inode] = candidateID
+      }
+    }
+    let now = Date()
+    let plan = CleanupPlan(
+      id: UUID().uuidString, hostID: config.hostID, createdAt: now,
+      expiresAt: now.addingTimeInterval(planLifetime), candidates: selected,
+      estimatedBytes: selected.reduce(0) { $0 + $1.artifact.allocatedBytes },
+      quietInterval: requiredAge)
+    return (plan, snapshots)
+  }
   public func execute(planID: String, expectedHostID: String, cancelled: () -> Bool = { false })
     throws -> CleanupReceipt
   {
+    try execute(
+      planID: planID, expectedHostID: expectedHostID, activity: activity, cancelled: cancelled)
+  }
+  func execute(
+    planID: String, expectedHostID: String, activity: any ArtifactActivityChecking,
+    cancelled: () -> Bool
+  ) throws -> CleanupReceipt {
     try state.validateID(planID)
     return try CleanupExecutionLock.withLock {
       try state.locked {
@@ -250,13 +304,16 @@ public final class AgentArtifactService {
           try authorize(candidate, configuration: config)
           try ArtifactReclaimer().validate(candidate.artifact)
           try HostCommand.refuseTracked(candidate.artifact, cancelled: cancelled)
-          try checkActivity(candidate.artifact, cancelled: cancelled)
+          try checkActivity(candidate.artifact, activity: activity, cancelled: cancelled)
           guard let stamp = stored.snapshots[candidate.id] else {
             throw AgentServiceError.refused("Plan has no snapshot")
           }
+          let requiredAge = max(quietInterval, plan.quietInterval, config.minimumAge ?? 0)
           let current = try ArtifactFilesystem.snapshot(
-            candidate.artifact, quietInterval: max(quietInterval, plan.quietInterval), now: Date(),
-            cancelled: cancelled)
+            candidate.artifact, quietInterval: requiredAge, now: clock(),
+            cancelled: cancelled,
+            recentWriteRefusal: recentWriteRefusal(
+              requiredAge: requiredAge, minimumAge: config.minimumAge))
           guard current.matches(stamp) else {
             throw AgentServiceError.refused("Artifact or project evidence changed since planning")
           }
@@ -372,11 +429,11 @@ public final class AgentArtifactService {
       allocatedBytes: 0, createdAt: nil, modifiedAt: nil, fileIdentity: identity)
     try ArtifactReclaimer().validate(artifact)
     let stamp = try ArtifactFilesystem.snapshot(
-      artifact, quietInterval: 0, now: Date(), cancelled: cancelled)
+      artifact, quietInterval: 0, now: clock(), cancelled: cancelled)
     let measured = Artifact(
       kind: kind, path: output.path, projectPath: project.path,
       allocatedBytes: stamp.nodes.values.reduce(Int64(0)) { $0.addingClamped($1.allocatedBytes) },
-      createdAt: nil, modifiedAt: stamp.nodes[""]?.modified, fileIdentity: identity)
+      createdAt: nil, modifiedAt: stamp.nodes.values.map(\.modified).max(), fileIdentity: identity)
     return ArtifactCandidate(
       id: measured.id, rootID: root.id, artifact: measured,
       evidence: stamp.markers.keys.sorted(), authorized: root.grantedKinds.contains(kind))
@@ -390,7 +447,23 @@ public final class AgentArtifactService {
       !candidate.artifact.kind.isKnownContainerArtifact
     else { throw AgentServiceError.refused("No current cleanup permission for this artifact") }
   }
-  private func checkActivity(_ artifact: Artifact, cancelled: () -> Bool) throws {
+  /// The refusal for build output with a write newer than `requiredAge`.
+  private func recentWriteRefusal(requiredAge: TimeInterval, minimumAge: TimeInterval?)
+    -> (TimeInterval) -> String
+  {
+    { age in
+      var text =
+        "Something wrote to this build output \(RecentWrites.ageText(age)) ago. "
+        + "Cleanup needs \(RecentWrites.ageText(requiredAge)) without a write."
+      if let minimumAge, minimumAge > 0 {
+        text += " The owner of this machine set the minimum age to \(RecentWrites.ageText(minimumAge))."
+      }
+      return text
+    }
+  }
+  private func checkActivity(
+    _ artifact: Artifact, activity: any ArtifactActivityChecking, cancelled: () -> Bool
+  ) throws {
     let assessment = try activity.assess(
       project: artifact.projectURL, artifact: artifact.url, cancelled: cancelled)
     guard assessment.state == .noDetectedActivity else {

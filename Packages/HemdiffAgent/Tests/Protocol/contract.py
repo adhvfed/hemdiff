@@ -83,14 +83,19 @@ class Contract(unittest.TestCase):
             self.assertEqual(result.returncode, 0)
             self.assertFalse(self.state.exists())
         self.cli('status', 'unexpected', success=False)
+        self.cli('reclaim', '--older-than', '30s', success=False)
+        self.cli('policy', 'minimum-age', '31d', success=False)
         self.assertFalse(self.state.exists())
     def test_sdk_protocol_and_read_only_defaults(self):
         client = Client(self.state)
         try:
             listed = client.request('tools/list')['result']['tools']
-            self.assertEqual({tool['name'] for tool in listed}, {'status', 'inventory', 'prepare_cleanup', 'execute_cleanup', 'cleanup_receipt'})
-            execute = next(tool for tool in listed if tool['name'] == 'execute_cleanup')
-            self.assertTrue(execute['annotations']['destructiveHint'])
+            self.assertEqual({tool['name'] for tool in listed}, {'status', 'inventory', 'prepare_cleanup', 'execute_cleanup', 'cleanup_receipt', 'disk_space', 'reclaimable_space', 'reclaim_space'})
+            tools = {tool['name']: tool for tool in listed}
+            self.assertTrue(tools['execute_cleanup']['annotations']['destructiveHint'])
+            self.assertTrue(tools['reclaim_space']['annotations']['destructiveHint'])
+            self.assertTrue(tools['disk_space']['annotations']['readOnlyHint'])
+            self.assertTrue(tools['reclaimable_space']['annotations']['readOnlyHint'])
             status = client.tool('status')['result']['structuredContent']
             self.assertEqual(status['roots'], [])
             self.assertTrue(status['hostID'])
@@ -104,6 +109,21 @@ class Contract(unittest.TestCase):
             self.assertIn('error', client.request('method/unknown'))
             self.assertTrue(client.tool('cleanup_receipt', {'plan_id': 'missing'})['result']['isError'])
             self.assertTrue(client.tool('inventory', {'cursor': 'expired:0'})['result']['isError'])
+            disk = client.tool('disk_space')['result']['structuredContent']
+            self.assertGreater(disk['totalBytes'], 0)
+            self.assertIn(disk['pressure'], ['fine', 'low', 'critical'])
+            self.assertEqual(client.tool('disk_space', {'path': str(self.base)})['result']['structuredContent']['path'], str(self.base))
+            self.assertIn('error', client.tool('disk_space', {'path': 'relative'}))
+            space = client.tool('reclaimable_space', {'older_than_minutes': 45})['result']['structuredContent']
+            self.assertEqual(space['deletableBytes'], 0)
+            self.assertIsNone(space['minimumAge'])
+            self.assertIn(2700, [row['olderThan'] for row in space['ages']])
+            self.assertIn('error', client.tool('reclaim_space', {}))
+            self.assertIn('error', client.tool('reclaim_space', {'older_than_minutes': 0}))
+            self.assertIn('error', client.tool('reclaim_space', {'older_than_minutes': 30, 'root': '/'}))
+            self.assertIn('error', client.tool('reclaim_space', {'older_than_minutes': 30, 'kinds': ['xcodeDerivedData']}))
+            report = client.tool('reclaim_space', {'older_than_minutes': 30, 'dry_run': True})['result']['structuredContent']
+            self.assertEqual(report['removed'], []); self.assertEqual(report['stopReason'], 'finished')
         finally: client.close()
     def test_real_cleanup_pagination_revocation_receipts(self):
         project = self.base / 'project'; project.mkdir()
@@ -113,13 +133,15 @@ class Contract(unittest.TestCase):
         for directory in ['.next', 'node_modules']:
             (project / directory).mkdir(); (project / directory / 'output').write_bytes(b'x' * 8192)
         root = self.cli('roots', 'add', str(project))
+        created = time.time()
         candidates = self.cli('inventory')['candidates']
         self.assertEqual(len(candidates), 2)
         self.assertTrue(all(not candidate['authorized'] for candidate in candidates))
         self.cli('plan', candidates[0]['id'], success=False)
         self.cli('permissions', 'grant', root['id'], 'nextBuild', 'nodeModules')
         # Production quiet-period policy is intentionally not disabled for tests.
-        time.sleep(31)
+        # The reclaim part below needs output that nothing wrote to for a full minute.
+        time.sleep(max(0, created + 61 - time.time()))
         client = Client(self.state)
         try:
             page = client.tool('inventory', {'limit': 1})['result']['structuredContent']
@@ -146,6 +168,21 @@ class Contract(unittest.TestCase):
             receipt = client.tool('cleanup_receipt', {'plan_id': plan['id']})['result']['structuredContent']
             retry = client.tool('execute_cleanup', {'plan_id': plan['id'], 'host_id': plan['hostID']})['result']['structuredContent']
             self.assertEqual(receipt, result); self.assertEqual(retry, result)
+            # The owner's minimum age wins over the age an agent asks for.
+            self.assertEqual(self.cli('policy', 'minimum-age', '2h')['minimumAge'], 7200)
+            kept = client.tool('reclaim_space', {'older_than_minutes': 1})['result']['structuredContent']
+            self.assertEqual(kept['olderThan'], 7200); self.assertEqual(kept['removed'], [])
+            self.assertIsNone(self.cli('policy', 'minimum-age', 'none')['minimumAge'])
+            remaining = next(c['artifact'] for c in candidates if c['id'] not in ids)
+            dry = self.cli('reclaim', '--older-than', '1m', '--dry-run')
+            self.assertEqual([folder['path'] for folder in dry['removed']], [remaining['path']], dry)
+            self.assertTrue(pathlib.Path(remaining['path']).exists())
+            reclaimed = client.tool('reclaim_space', {'older_than_minutes': 1, 'kinds': [remaining['kind']]})['result']['structuredContent']
+            self.assertEqual([folder['path'] for folder in reclaimed['removed']], [remaining['path']], reclaimed)
+            self.assertFalse(pathlib.Path(remaining['path']).exists())
+            self.assertEqual((project / 'source.txt').read_text(), 'must survive')
+            space = self.cli('reclaimable')
+            self.assertEqual(space['deletableFolders'], 0)
         finally: client.close()
     def test_disconnect_cancels_inventory_and_exits(self):
         project = self.base / 'project'; project.mkdir()

@@ -7,6 +7,9 @@ struct AgentConfiguration: Codable {
   let hostID: String
   let machineBinding: String
   var roots: [AgentRoot] = []
+  /// Seconds without a write before an agent may delete build output. Nil when the owner has
+  /// not set one. Configuration files written before this field existed have no value here.
+  var minimumAge: TimeInterval? = nil
 }
 final class AgentState {
   let url: URL

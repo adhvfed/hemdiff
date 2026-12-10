@@ -7,6 +7,12 @@ is exposed for agent deletion.
 
 ## Configure a machine
 
+On a Mac with the Hemdiff app, **Settings → AI Tools** does this setup: it adds
+the MCP server to the AI tools you switch on, and it holds the folders and the
+minimum age. The app has the executable inside, at
+`Hemdiff.app/Contents/Helpers/hemdiff`. The rest of this page is for the command
+line and for machines without the app.
+
 Install the `hemdiff` executable built by `tools/build-agent.sh`. Use absolute
 paths when configuring roots or MCP clients. No global agent configuration is
 changed by the installer or by starting the server.
@@ -39,6 +45,23 @@ permissions for that root. `roots remove ROOT_ID` removes its read scope and
 grants. Pending plans are subject to current permissions when executed; knowing
 a plan ID or setting an agent argument cannot grant authority.
 
+### Minimum age
+
+To keep agents away from build output that is in use, set a minimum age. When
+an agent cleans up, Hemdiff then refuses any folder that something wrote to more
+recently than that. This holds for every cleanup path: `prepare_cleanup`,
+`execute_cleanup` and `reclaim_space`.
+
+```sh
+hemdiff policy minimum-age 30m     # also 90s, 2h, 7d; at most 30d
+hemdiff policy minimum-age none
+```
+
+`status` shows the setting as `minimumAge` in seconds, or `null` when it is not
+set. Like roots and grants, only the command line and the app can change it.
+There is no MCP tool for it. A configuration file from an earlier version loads
+without the setting.
+
 Root grants are standing authorization to remove matching build output in that
 workspace. Grant only the kinds the operator intends agents to clean. A client's
 per-tool approval dialog is an additional choice, not Hemdiff's permission store.
@@ -69,6 +92,12 @@ MCP tools:
 | `prepare_cleanup` | Validate and persist an exact expiring plan | Local plan record |
 | `execute_cleanup` | Revalidate and execute the plan on the expected host | Permanent removal of authorized artifacts; receipt |
 | `cleanup_receipt` | Retrieve an outcome after success, interruption or reconnect | May finalize an interrupted journal; no deletion |
+| `disk_space` | Size, free space and pressure of a disk (`path` optional, default: home folder) | None |
+| `reclaimable_space` | Permitted build output by age of the last write (`older_than_minutes` optional) | None |
+| `reclaim_space` | Delete permitted build output that nothing wrote to for `older_than_minutes`, oldest first | Permanent removal of authorized artifacts; one receipt per folder |
+
+The server also sends short instructions on connect. They describe the workflow
+below for clients that show server instructions to the model.
 
 There are no MCP tools for root administration, grants, arbitrary paths, shell
 execution or Trash emptying. Tool argument objects reject unknown keys and wrong
@@ -98,6 +127,66 @@ limited to 1 MiB with a 16-frame queue and at most 16 outstanding requests;
 overflow closes the session. The official
 MCP Swift SDK handles negotiation, method routing and cancellation. Stdout carries
 protocol data only.
+
+## When the disk is full
+
+This is for a coding agent whose build failed with "No space left on device",
+or that is about to start a large build.
+
+1. Call `disk_space`. Its `pressure` is `fine`, `low` or `critical`. These are
+   the app's levels: critical below 5 GB or 3 percent free, low below 20 GB or a
+   tenth of the disk.
+2. When space is low, call `reclaimable_space`. Each row in `ages` gives the
+   bytes and folders that nothing wrote to for that many seconds, from 10
+   minutes to 30 days, and the part of the disk they use.
+3. Call `reclaim_space` with `older_than_minutes` of 30 or more. Add
+   `until_free_bytes` to stop once the disk has enough free space. Add
+   `dry_run: true` first if you want to see the list.
+
+Do not delete build folders with `rm -rf`. Another agent may be building in
+them, and its build then fails in ways that are hard to trace.
+
+The same steps on the command line:
+
+```sh
+hemdiff space [ABSOLUTE_PATH]
+hemdiff reclaimable [--older-than DURATION]
+hemdiff reclaim --older-than DURATION [--until-free SIZE] [--kind KIND]... \
+  [--under ABSOLUTE_PATH] [--dry-run]
+```
+
+DURATION is a whole number with `s`, `m`, `h` or `d`. SIZE is bytes, or a whole
+number with `KB`, `MB`, `GB` or `TB` (decimal, so `20GB` is 20,000,000,000).
+
+### How `reclaim` decides
+
+The age it uses is the largest of the age asked for, the owner's minimum age and
+the 30-second quiet interval. The report gives it as `olderThan`. The last write
+of a folder is the newest change time or modification time of any entry inside
+it, at any depth. The inventory shows the same date as `modifiedAt`.
+
+`reclaim` scans once, keeps the permitted folders that match `kinds` and
+`under`, and sorts them oldest first. `under` matches whole path parts, so
+`/work/app` does not include `/work/app-old`. Each folder then goes through its
+own plan and every check of `prepare_cleanup` and `execute_cleanup`: root and
+grant, layout, Git-tracked files, open files, the write check across the whole
+tree, nested repositories, the cleanup lock, the journal and the receipt. When a
+folder fails a check, the report lists it in `skipped` with the reason, and the
+next folder is tried. The open-files check runs once per folder, and the plan
+and the deletion reuse its answer for up to 10 seconds.
+
+With `until_free_bytes`, it stops before the next folder when the disk has that
+much free space. It also stops when the free space at the start plus the
+estimated removed bytes reaches the target, because macOS can report freed space
+late. Free space is measured on the disk of `under`, or else of the home folder.
+
+A dry run checks each folder the same way, but deletes nothing and stores no
+plan. Its `removed` list holds the folders a real run would remove.
+
+The report gives `freeBytesBefore`, `freeBytesAfter`, `removed` (path, kind,
+bytes, last write), `skipped` (path, reason), `estimatedRemovedBytes` and
+`stopReason`: `finished`, `targetReached` or `cancelled`. The command exits with
+0 when it ran, even when it skipped folders, and with 130 when it was cancelled.
 
 ## Remote machines over SSH
 
@@ -145,6 +234,7 @@ symlinks are unlinked as entries; their targets are never traversed. Root identi
 marker evidence, recursive metadata, current grants and activity are rechecked.
 Repository scripts are not executed. Detected active use or an unknown activity
 assessment refuses cleanup. The 30-second quiet interval is deliberately retained.
+The owner's minimum age and the age given to `reclaim` can only make it longer.
 
 Those checks cannot prove a build will not start afterwards, make the filesystem
 transactional, or prevent a hostile process with the same user privileges from

@@ -18,6 +18,23 @@ public struct AgentStatus: Codable, Sendable {
   public let version: Int
   public let hostID: String
   public let roots: [AgentRoot]
+  /// Seconds without a write before an agent may delete build output. Nil when the owner has
+  /// not set one. JSON shows nil as `null`, so a reader can see that the setting exists.
+  public let minimumAge: TimeInterval?
+  public init(version: Int, hostID: String, roots: [AgentRoot], minimumAge: TimeInterval?) {
+    self.version = version
+    self.hostID = hostID
+    self.roots = roots
+    self.minimumAge = minimumAge
+  }
+  private enum CodingKeys: String, CodingKey { case version, hostID, roots, minimumAge }
+  public func encode(to encoder: Encoder) throws {
+    var container = encoder.container(keyedBy: CodingKeys.self)
+    try container.encode(version, forKey: .version)
+    try container.encode(hostID, forKey: .hostID)
+    try container.encode(roots, forKey: .roots)
+    try container.encode(minimumAge, forKey: .minimumAge)
+  }
 }
 public struct ArtifactCandidate: Codable, Sendable, Identifiable {
   public let id: String

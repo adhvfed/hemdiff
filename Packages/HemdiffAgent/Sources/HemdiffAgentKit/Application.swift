@@ -63,6 +63,16 @@ public enum Application {
           let receipt = try service.execute(planID: id, expectedHostID: host, cancelled: cancelled)
           return try result(receipt, code: receipt.outcome == .completed ? 0 : 2)
         case let .receipt(id): return try result(service.receipt(planID: id))
+        case let .space(path):
+          return try result(service.diskSpace(at: path.map { URL(fileURLWithPath: $0) }))
+        case let .reclaimable(age):
+          return try result(service.reclaimable(olderThan: age, cancelled: cancelled))
+        case let .reclaim(request):
+          let report = try service.reclaim(request, cancelled: cancelled)
+          return try result(report, code: report.stopReason == .cancelled ? 130 : 0)
+        case let .minimumAge(seconds):
+          try service.setMinimumAge(seconds)
+          return try result(service.status())
         default: throw CommandError.invalid("Unsupported operation")
         }
       }

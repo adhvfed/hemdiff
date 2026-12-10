@@ -107,9 +107,17 @@ struct ArtifactFilesystem {
     _ = try DirectoryDescriptor(path: canonical.path)
     return canonical
   }
+  /// `recentWriteRefusal` receives the age of a write that is newer than `quietInterval` and
+  /// returns the refusal message. Without it, the message is a general one.
   static func snapshot(
-    _ artifact: Artifact, quietInterval: TimeInterval, now: Date, cancelled: () -> Bool, validatedKnownContainer: Bool = false, allowingContentChanges: Bool = false, rootOnly: Bool = false
+    _ artifact: Artifact, quietInterval: TimeInterval, now: Date, cancelled: () -> Bool, validatedKnownContainer: Bool = false, allowingContentChanges: Bool = false, rootOnly: Bool = false,
+    recentWriteRefusal: ((_ age: TimeInterval) -> String)? = nil
   ) throws -> ArtifactStamp {
+    func refuseRecentWrite(_ node: NodeStamp) -> AgentServiceError {
+      let age = max(0, now.timeIntervalSince(node.modified))
+      return .refused(
+        recentWriteRefusal?(age) ?? "Build output changed recently; wait for it to become idle")
+    }
     let project = try DirectoryDescriptor(path: artifact.projectPath)
     let root = try DirectoryDescriptor(path: artifact.path)
     let rootStat = try root.stat()
@@ -125,7 +133,7 @@ struct ArtifactFilesystem {
       guard stamp.directory || stamp.regular || stamp.symbolicLink, stamp.mountID == rootStat.mountID
       else { throw AgentServiceError.refused("Mounts and special files cannot be cleaned") }
       guard allowingContentChanges || now.timeIntervalSince(stamp.modified) >= quietInterval else {
-        throw AgentServiceError.refused("Build output changed recently; wait for it to become idle")
+        throw refuseRecentWrite(stamp)
       }
       nodes[relative] = stamp
       for name in try dir.names() {
@@ -147,8 +155,7 @@ struct ArtifactFilesystem {
           try walk(descriptor, path, child, depth: depth + 1)
         } else {
           guard allowingContentChanges || now.timeIntervalSince(child.modified) >= quietInterval else {
-            throw AgentServiceError.refused(
-              "Build output changed recently; wait for it to become idle")
+            throw refuseRecentWrite(child)
           }
           nodes[path] = child
         }
@@ -202,6 +209,10 @@ struct ArtifactFilesystem {
   /// Streaming read-only inventory inspection: enforces the same mount, depth, special-file,
   /// symlink, nested-VCS, and marker-evidence rules as `snapshot`, without retaining every
   /// descendant `NodeStamp` in RAM.
+  ///
+  /// `modified` is the newest write of any entry in the tree, by the same per-entry date that
+  /// the quiet check of `snapshot` uses. A build writes deep inside its output folder, so the
+  /// date of the top folder alone can be days older than the last build.
   static func inspectInventory(
     _ artifact: Artifact, cancelled: () -> Bool
   ) throws -> (bytes: Int64, modified: Date, evidence: [String]) {
@@ -212,6 +223,7 @@ struct ArtifactFilesystem {
       throw AgentServiceError.refused("Artifact crosses a filesystem boundary")
     }
     var bytes: Int64 = rootStat.allocatedBytes
+    var newest = rootStat.modified
     struct InodeKey: Hashable { let device: UInt64; let inode: UInt64 }
     var seenHardlinks = Set<InodeKey>()
     func walk(_ dir: DirectoryDescriptor, _ stamp: NodeStamp, depth: Int) throws {
@@ -230,6 +242,7 @@ struct ArtifactFilesystem {
         guard child.directory || child.regular || child.symbolicLink,
           child.mountID == rootStat.mountID
         else { throw AgentServiceError.refused("Mounts and special files cannot be cleaned") }
+        newest = max(newest, child.modified)
         if child.directory {
           let descriptor = try DirectoryDescriptor(parent: dir, name: name)
           let opened = try descriptor.stat()
@@ -248,6 +261,7 @@ struct ArtifactFilesystem {
       guard current.sameIdentity(stamp) else {
         throw AgentServiceError.refused("Directory changed during inspection")
       }
+      newest = max(newest, current.modified)
     }
     try walk(root, rootStat, depth: 0)
 
@@ -280,7 +294,7 @@ struct ArtifactFilesystem {
         evidence.append(name)
       }
     }
-    return (bytes, rootStat.modified, evidence.sorted())
+    return (bytes, newest, evidence.sorted())
   }
   /// Explicit interactive override: permit changing contents, but never follow links,
   /// cross mounts, remove nested version control, or accept a replaced root.
