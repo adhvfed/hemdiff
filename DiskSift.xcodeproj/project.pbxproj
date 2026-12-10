@@ -54,6 +54,7 @@
 		B3CB8C3C8CB24E470703A715 /* RootView.swift in Sources */ = {isa = PBXBuildFile; fileRef = 171B9B50BC00FDF7B26B4437 /* RootView.swift */; };
 		BB6C06A7FF26A73321D4BB0B /* ProjectSuggestionSelection.swift in Sources */ = {isa = PBXBuildFile; fileRef = A339126A0F51E4A47F869F6F /* ProjectSuggestionSelection.swift */; };
 		BD16EA0BFBE64F9548BBF578 /* ProjectSuggestionSelectionTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 2154378CBB69224370014C43 /* ProjectSuggestionSelectionTests.swift */; };
+		BD45E20A03F2D0671B71F75D /* DiskAlert.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0DA6A16534B8819EA8041D34 /* DiskAlert.swift */; };
 		C547F08A723417978EE1883C /* SetupTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 1A4C211DCE0D8C73A8712F56 /* SetupTests.swift */; };
 		C8516DFBCF033EB2F8DAD152 /* MenuBarController.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5794AE8D13B55C7994B2F800 /* MenuBarController.swift */; };
 		C94306FD398C5765BE837EB6 /* GitCommand.swift in Sources */ = {isa = PBXBuildFile; fileRef = A731E55B18D1AC8A34BF78E5 /* GitCommand.swift */; };
@@ -64,6 +65,7 @@
 		E3FDDFB2D693173339D1BFDD /* ScanProcessTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 4CA0E4A675AD75787A15990B /* ScanProcessTests.swift */; };
 		E4B9DF65B96B8E30EA59A722 /* Theme.swift in Sources */ = {isa = PBXBuildFile; fileRef = 82D526CEFBDC03180C22C7B0 /* Theme.swift */; };
 		E5D7F259C3D92AA591B70219 /* AppModel.swift in Sources */ = {isa = PBXBuildFile; fileRef = 0D4518745E021F3CA2E3DD90 /* AppModel.swift */; };
+		E8D895BA236498311BC5E237 /* LoginItem.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6FA58BCBA00D9481E6EEB4B7 /* LoginItem.swift */; };
 		EA9F20CE84ED7078E423F684 /* TrashView.swift in Sources */ = {isa = PBXBuildFile; fileRef = F06B15F2A3519855E64F3C90 /* TrashView.swift */; };
 		F4F47F06BA171ADEAF542BB5 /* HemdiffCore in Frameworks */ = {isa = PBXBuildFile; productRef = FA9750F6BA159F30436A2C1B /* HemdiffCore */; };
 		F94765B0F9F3DFEEE62BE2A4 /* ContentClassificationTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 901A9E8FAE8C5F22BFAC5226 /* ContentClassificationTests.swift */; };
@@ -85,6 +87,7 @@
 		0780BAE8B2390AC585A87294 /* MenuBarPanel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MenuBarPanel.swift; sourceTree = "<group>"; };
 		09567CF2717EE9D6E01B1478 /* ProjectLocatorTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectLocatorTests.swift; sourceTree = "<group>"; };
 		0D4518745E021F3CA2E3DD90 /* AppModel.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppModel.swift; sourceTree = "<group>"; };
+		0DA6A16534B8819EA8041D34 /* DiskAlert.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DiskAlert.swift; sourceTree = "<group>"; };
 		10F01884EA1FF3095A60E259 /* HemdiffCore.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = HemdiffCore.swift; sourceTree = "<group>"; };
 		171B9B50BC00FDF7B26B4437 /* RootView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = RootView.swift; sourceTree = "<group>"; };
 		18F012DA0114BDD88AC00A52 /* ArtifactScannerTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ArtifactScannerTests.swift; sourceTree = "<group>"; };
@@ -107,6 +110,7 @@
 		649880903AC932A26F73CF32 /* ProjectLocator.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = ProjectLocator.swift; sourceTree = "<group>"; };
 		65718923212786163FA5CFDA /* CleanupRunTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CleanupRunTests.swift; sourceTree = "<group>"; };
 		67E09CB16FD5E20618B6BBC3 /* CleanupBar.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CleanupBar.swift; sourceTree = "<group>"; };
+		6FA58BCBA00D9481E6EEB4B7 /* LoginItem.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = LoginItem.swift; sourceTree = "<group>"; };
 		711A8D1ACBDC11539CCE35F6 /* CleanupRun.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CleanupRun.swift; sourceTree = "<group>"; };
 		7184DAD1C0C41A963890555D /* HemdiffCore */ = {isa = PBXFileReference; lastKnownFileType = folder; name = HemdiffCore; path = Packages/HemdiffCore; sourceTree = SOURCE_ROOT; };
 		73D896C56A30AEFAEEDE5EC2 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
@@ -241,10 +245,12 @@
 				98A338E3559190C8F6956226 /* AppPaths.swift */,
 				EA9152DC80AD2CDC659899AF /* ArtifactScanner.swift */,
 				9C8AC13B034FC5393560317B /* ContentIndex.swift */,
+				0DA6A16534B8819EA8041D34 /* DiskAlert.swift */,
 				3E81775606F72D2842244F8A /* FileGitProtection.swift */,
 				613DB89808CB2584FB359151 /* FileOperations.swift */,
 				A731E55B18D1AC8A34BF78E5 /* GitCommand.swift */,
 				97FF593F67F3568BA342CEE2 /* GitRepository.swift */,
+				6FA58BCBA00D9481E6EEB4B7 /* LoginItem.swift */,
 				649880903AC932A26F73CF32 /* ProjectLocator.swift */,
 				50017B0DB86D22AA4CE08F66 /* ProjectSuggestions.swift */,
 				5FC76850855AA06AA5BECC7E /* ScanProcess.swift */,
@@ -454,6 +460,7 @@
 				00F22D48243FA1C1C824C20B /* CleanupView.swift in Sources */,
 				3B27C0524EA6046B5B984666 /* ContentIndex.swift in Sources */,
 				A0FDFDBF589820B04B7936F0 /* ContentModels.swift in Sources */,
+				BD45E20A03F2D0671B71F75D /* DiskAlert.swift in Sources */,
 				233EC869514BD71F958BA525 /* DiskModels.swift in Sources */,
 				5D8CEA16195E073FE7EFCC6F /* DiskSiftApp.swift in Sources */,
 				3B14138D5004B4582983BCB3 /* FileGitProtection.swift in Sources */,
@@ -466,6 +473,7 @@
 				666B59EF3CBD9F90473E64D1 /* HemdiffCore.swift in Sources */,
 				8D90A0BCACACCAA2410A8500 /* ImmediateCleanup.swift in Sources */,
 				4A8E78D564DA9C4F3F710635 /* LocationsView.swift in Sources */,
+				E8D895BA236498311BC5E237 /* LoginItem.swift in Sources */,
 				3CE8187B772E49711C708B48 /* ManagementComponents.swift in Sources */,
 				17316BB620BED67B2A0535FD /* MediaPreview.swift in Sources */,
 				C8516DFBCF033EB2F8DAD152 /* MenuBarController.swift in Sources */,

@@ -43,15 +43,31 @@ private struct GeneralSettings: View {
     @Environment(\.openWindow) private var openWindow
     @AppStorage("showsMenuBarExtra") private var showsMenuBarExtra = true
     @AppStorage(MenuBarFreeSpace.defaultsKey) private var menuBarFreeSpace = MenuBarFreeSpace.whenLow.rawValue
+    @AppStorage(DiskAlert.defaultsKey) private var alertsWhenAlmostFull = true
+    @State private var opensAtLogin = LoginItem.isEnabled
+    @State private var loginError: String?
 
     var body: some View {
         Form {
+            Section("When the disk fills up") {
+                Toggle("Open Hemdiff at login", isOn: Binding(
+                    get: { opensAtLogin },
+                    set: { wanted in
+                        loginError = LoginItem.set(wanted)
+                        opensAtLogin = LoginItem.isEnabled
+                    }
+                ))
+                Toggle("Tell me when the disk is almost full", isOn: $alertsWhenAlmostFull)
+                Text(loginError ?? "Free Space Now starts at once only when Hemdiff already runs. The alert has a button that starts it.")
+                    .font(.caption)
+                    .foregroundStyle(loginError == nil ? AnyShapeStyle(.secondary) : AnyShapeStyle(DiskSiftTheme.danger))
+            }
             Section {
-                Toggle("Scan when Hemdiff opens", isOn: Binding(
+                Toggle("Keep the list up to date", isOn: Binding(
                     get: { model.scansAutomatically },
                     set: { model.scansAutomatically = $0 }
                 ))
-                Text("Hemdiff scans again when its list is older than 15 minutes. You can use the old list while it scans.")
+                Text("Hemdiff scans again when you open it and its list is older than 15 minutes, and every 6 hours while it runs. You can use the old list while it scans.")
                     .font(.caption).foregroundStyle(.secondary)
             }
             Section("Menu bar") {

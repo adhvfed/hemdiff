@@ -81,6 +81,12 @@ final class AppModel: ObservableObject {
     private var cleanupPreparationCount = 0
     private var scanTask: Task<Void, Never>?
     private var volumeTask: Task<Void, Never>?
+    private var backgroundScanTask: Task<Void, Never>?
+    private var gitAnswerTask: Task<Void, Never>?
+    /// For build folders in a repository: the saved answer from Git that no file in the
+    /// folder is tracked. Free Space Now deletes such a folder without starting Git.
+    private var untrackedProofs: [Artifact.ID: GitIndexStamp] = [:]
+    private var isAskingGit = false
     private var cleanupWorker: Task<ReclaimResult, Never>?
     private var scanGeneration = UUID()
     private var maintainedContentIndex: String?
@@ -92,6 +98,9 @@ final class AppModel: ObservableObject {
     static let freshnessInterval: TimeInterval = 6 * 60 * 60
     /// The age at which opening the window starts a scan on its own.
     static let automaticScanInterval: TimeInterval = 15 * 60
+    /// The age at which Hemdiff scans on its own while it only sits in the menu bar.
+    /// With a list that is never older, Free Space Now knows what to delete when it is needed.
+    static let backgroundScanInterval: TimeInterval = 6 * 60 * 60
     private static let rootsDefaultsKey = "scanRootPaths"
     private static let automaticScanKey = "scansAutomatically"
 
@@ -150,6 +159,25 @@ final class AppModel: ObservableObject {
             }
         }
 
+        backgroundScanTask = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .seconds(30 * 60))
+                guard !Task.isCancelled else { break }
+                // A scan reads the whole home folder. On battery saving it can wait.
+                guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { continue }
+                self?.scanIfOutdated(olderThan: Self.backgroundScanInterval)
+            }
+        }
+
+        gitAnswerTask = Task { [weak self] in
+            while !Task.isCancelled {
+                await self?.askGitAboutUnusedFolders()
+                // A commit or `git add` makes the saved answer of that repository unusable.
+                // A round in which every answer still holds only reads file dates.
+                try? await Task.sleep(for: .seconds(10))
+            }
+        }
+
         let referencedIndex = snapshot.content.indexPath
         Task.detached(priority: .utility) {
             AppPaths.removeOrphanedIndexes(keeping: referencedIndex)
@@ -168,6 +196,8 @@ final class AppModel: ObservableObject {
     deinit {
         scanTask?.cancel()
         volumeTask?.cancel()
+        backgroundScanTask?.cancel()
+        gitAnswerTask?.cancel()
     }
 
     // MARK: - Setup
@@ -212,14 +242,15 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Called when the window opens or the app comes to the front. The saved list stays on
-    /// screen and usable while the new scan runs, so nobody waits for it.
-    func scanIfOutdated(now: Date = Date()) {
+    /// Called when the window opens or the app comes to the front, and every half hour with
+    /// a larger `maxAge`. The saved list stays on screen and usable while the new scan runs,
+    /// so nobody waits for it.
+    func scanIfOutdated(now: Date = Date(), olderThan maxAge: TimeInterval = AppModel.automaticScanInterval) {
         guard scansAutomatically, !isShowingSetup else { return }
         // With the disk almost full, the window is opened to delete. A scan would compete
         // with the delete for the disk, and the saved list is enough to start from.
         if pressure == .critical, !immediateCleanup.isEmpty { return }
-        guard !coversCurrentRoots || !snapshot.isFresh(at: now, maxAge: Self.automaticScanInterval) else {
+        guard !coversCurrentRoots || !snapshot.isFresh(at: now, maxAge: maxAge) else {
             // The saved list has no worktrees in it. They are checked again on their own.
             if now.timeIntervalSince(worktreesInspectedAt) > Self.automaticScanInterval {
                 Task { await refreshWorktrees() }
@@ -437,23 +468,40 @@ final class AppModel: ObservableObject {
     }
 
     /// Deletes what `immediateCleanup` lists, starting at once and without a review.
-    /// Returns when the cleanup is done.
-    func freeSpaceNow() async {
+    /// Returns when the cleanup is done. `clickedAt` is the `ClickTime` of the click.
+    func freeSpaceNow(clickedAt: TimeInterval? = nil) async {
         guard !isCleanupBlocked, !isShowingSetup else { return }
         let plan = immediateCleanup
         guard !plan.isEmpty else { return }
         let expected = plan.expected
-        let queue = plan.queue
         let service = cleanup
+        let proofs = untrackedProofs
+        let queue = plan.queue { service.startsWithoutGit($0, untracked: proofs) }
         await runCleanup(
             of: queue, shownAsWorking: expected, worktrees: [],
-            expectedCount: expected.count, expectedBytes: plan.expectedBytes
+            expectedCount: expected.count, expectedBytes: plan.expectedBytes, clickedAt: clickedAt
         ) { progress in
             service.deleteNow(
-                queue, progress: progress,
+                queue, untracked: proofs, progress: progress,
                 shouldDelete: { plan.shouldDelete($0, removedBytes: progress.state.removedBytes) },
                 cancelled: { Task.isCancelled })
         }
+    }
+
+    /// Asks Git ahead of time about the folders Free Space Now would delete, so the click
+    /// itself starts no Git process. Folders whose saved answer still holds are skipped.
+    func askGitAboutUnusedFolders() async {
+        guard !isAskingGit, !isCleanupBlocked else { return }
+        isAskingGit = true
+        defer { isAskingGit = false }
+        let service = cleanup
+        let known = untrackedProofs
+        let folders = immediateCleanup.queue
+        let fresh = await Task.detached(priority: .utility) {
+            service.untrackedProofs(for: folders.filter { !service.startsWithoutGit($0, untracked: known) })
+        }.value
+        let listed = Set(folders.map(\.id))
+        untrackedProofs = known.filter { listed.contains($0.key) }.merging(fresh) { _, new in new }
     }
 
     nonisolated static func openAppIdentifiers() -> Set<String> {
@@ -488,7 +536,9 @@ final class AppModel: ObservableObject {
     }
 
     /// Deletes the confirmed folders and removes the confirmed worktrees.
-    func delete(_ plan: InteractiveCleanupPlan?, worktrees confirmedWorktrees: [Worktree]) async {
+    func delete(
+        _ plan: InteractiveCleanupPlan?, worktrees confirmedWorktrees: [Worktree], clickedAt: TimeInterval? = nil
+    ) async {
         let artifacts = plan?.artifacts ?? []
         let service = cleanup
         var deleteFolders: (@Sendable (CleanupProgress) -> ReclaimResult)?
@@ -502,6 +552,7 @@ final class AppModel: ObservableObject {
             expectedCount: artifacts.count + confirmedWorktrees.count,
             expectedBytes: artifacts.reduce(0) { $0 + $1.allocatedBytes }
                 + confirmedWorktrees.reduce(0) { $0 + $1.allocatedBytes },
+            clickedAt: clickedAt,
             deleteFolders: deleteFolders)
     }
 
@@ -517,6 +568,7 @@ final class AppModel: ObservableObject {
         worktrees confirmedWorktrees: [Worktree],
         expectedCount: Int,
         expectedBytes: Int64,
+        clickedAt: TimeInterval?,
         deleteFolders: (@Sendable (CleanupProgress) -> ReclaimResult)?
     ) async {
         guard !isCleanupBlocked else {
@@ -541,7 +593,8 @@ final class AppModel: ObservableObject {
 
         var removedPaths: [String] = []
         if let deleteFolders {
-            let result = await execute(deleteFolders, updating: &current)
+            let result = await execute(
+                deleteFolders, clickedAt: clickedAt ?? ProcessInfo.processInfo.systemUptime, updating: &current)
             let removed = artifacts.filter { result.reclaimedIDs.contains($0.id) }
             removedPaths += removed.map(\.path)
             current.removedCount = removed.count
@@ -604,11 +657,21 @@ final class AppModel: ObservableObject {
     /// Runs the delete off the main thread and copies its progress into `run` twenty times a second.
     private func execute(
         _ deleteFolders: @escaping @Sendable (CleanupProgress) -> ReclaimResult,
+        clickedAt: TimeInterval,
         updating current: inout CleanupRun
     ) async -> ReclaimResult {
         let progress = CleanupProgress()
         let worker = Task.detached(priority: .userInitiated) { deleteFolders(progress) }
         cleanupWorker = worker
+        // Looks every millisecond until the first byte is gone, to time the start.
+        let firstByte = Task.detached(priority: .userInitiated) { () -> TimeInterval? in
+            while !Task.isCancelled {
+                if progress.removedBytes > 0 { return ProcessInfo.processInfo.systemUptime - clickedAt }
+                try? await Task.sleep(for: .milliseconds(1))
+            }
+            return nil
+        }
+        defer { firstByte.cancel() }
         var published = Set<Artifact.ID>()
         var tick = 0
         while !(await Self.finished(worker, within: .milliseconds(50))) {
@@ -625,7 +688,9 @@ final class AppModel: ObservableObject {
             if tick % 10 == 0 { refreshVolume() }
             run = current
         }
-        return await worker.value
+        let result = await worker.value
+        if progress.removedBytes > 0 { current.startDelay = await firstByte.value }
+        return result
     }
 
     /// True when the task ended before the time ran out.

@@ -122,7 +122,8 @@ struct CleanupConfirmation: View {
                 Button("Delete Permanently", role: .destructive) {
                     let plan = plan
                     let worktrees = review.worktrees
-                    Task { await model.delete(plan, worktrees: worktrees) }
+                    let clickedAt = ClickTime.current
+                    Task { await model.delete(plan, worktrees: worktrees, clickedAt: clickedAt) }
                 }
                 .buttonStyle(HemdiffButtonStyle(emphasis: .destructive))
                 .disabled(!isReady || model.isCleanupBlocked)
@@ -163,7 +164,8 @@ struct FreeSpaceNowButton: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 6) {
             Button {
-                Task { await model.freeSpaceNow() }
+                let clickedAt = ClickTime.current
+                Task { await model.freeSpaceNow(clickedAt: clickedAt) }
             } label: {
                 Text("Free \(ByteText.compact(plan.expectedBytes)) Now")
                     .monospacedDigit()
@@ -268,6 +270,9 @@ struct CleanupRunStatus: View {
             if run.removedBytes > 1_000_000_000, after - before < run.removedBytes / 2 {
                 parts.append("macOS can take a few minutes to hand the space back")
             }
+        }
+        if let delay = run.startDelay {
+            parts.append("started \(max(1, Int((delay * 1000).rounded()))) ms after the click")
         }
         if !run.failures.isEmpty {
             parts.append("\(run.failures.count) of \(run.itemCount) could not be deleted")

@@ -62,7 +62,7 @@ struct MenuBarPanel: View {
                         .font(.system(size: 30, weight: .bold, design: .rounded)).tracking(-0.6)
                         .monospacedDigit().contentTransition(.numericText())
                         .foregroundStyle(DiskSiftTheme.color(for: model.pressure))
-                    Text("free").font(.system(size: 15, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
+                    Text(VolumeMonitor.isPretending ? "free (pretend)" : "free").font(.system(size: 15, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
                     Spacer()
                     Text("of \(ByteText.compact(volume.totalBytes))").font(.caption).foregroundStyle(.secondary)
                 }

@@ -8,6 +8,32 @@ that developer tools regenerate on the next build, checks that each one really
 belongs to a project, and asks before it removes anything. A `hemdiff` command line tool and an MCP server share the same
 rules, so a coding agent can clean a remote Linux box with the same safety net.
 
+## When the disk is full
+
+Press **Free … Now**. Hemdiff starts to delete at once and asks nothing first.
+The button is at the top of the window and in the menu bar panel, and
+**View → Free Space Now** (⇧⌘⌫) does the same.
+
+- Build output and caches that nothing wrote to for a week are all deleted,
+  largest first.
+- When the disk is still short of room after that, newer folders follow, oldest
+  first. Hemdiff stops as soon as the disk has room again: 20 GB or 10 % of the
+  disk, whichever is larger.
+- Git worktrees are never part of it, and neither is the cache of an app that
+  is open.
+
+Each folder gets the same checks as a reviewed cleanup, right before it is
+deleted. A folder that fails a check is left alone and listed with the reason.
+The result bar shows how long the first delete took after the click.
+
+To be fast when it matters, Hemdiff has to run already. In **Settings →
+General**, **Open Hemdiff at login** starts it in the menu bar, and **Tell me
+when the disk is almost full** sends a notification with a **Free … Now**
+button when less than 5 GB or 3 % is free. While it runs, Hemdiff scans again
+every 6 hours, so the list is ready before you need it. It also asks Git ahead
+of time whether a build folder holds tracked files, so the click starts no Git
+process. On a disk with no space left at all, deleting still works.
+
 ## What it cleans
 
 Hemdiff only offers a folder for cleanup when it sits at the tool's default
@@ -75,8 +101,8 @@ last word.
 Check folders in the **Clean Up** list and press **Free Space…**. The bar at the bottom
 shows the exact folders first. Before it deletes anything, Hemdiff checks the
 folder identity, project marker, Git index and subtree safety again. Links are
-never followed, and Git repositories and mount points found inside a folder are
-kept. While a cleanup runs you see the freed bytes and the current folder, and
+never followed, and Git repositories, mount points, sockets and pipes found
+inside a folder are kept. While a cleanup runs you see the freed bytes and the current folder, and
 **Stop** ends it at the next file, or before the next worktree. When it is done, the bar shows how
 much was freed and lists every folder that failed with the reason. Stop running
 builds and dev servers first. Deletion is permanent.
@@ -110,8 +136,9 @@ Access before the app can read Trash.
 
 ## Menu bar
 
-The menu bar panel shows the free space, a **Free …** button for everything
-Hemdiff found, and the five largest projects. Each one is confirmed and deleted
+The menu bar panel shows the free space, the **Free … Now** button, and the five
+largest projects. When nothing is old enough for **Free … Now**, the button is
+**Free …** and shows everything Hemdiff found for a review. Each one is confirmed and deleted
 inside the panel, without opening another window. In **Settings → General** you
 can show the free space next to the icon, always or only when the disk is
 getting full. **View → Show Menu Bar Icon** brings the item back if you hid it.
@@ -169,6 +196,12 @@ swift test --package-path Packages/HemdiffAgent
 xcodebuild -project DiskSift.xcodeproj -scheme DiskSift \
   -destination 'platform=macOS,arch=arm64' test CODE_SIGNING_ALLOWED=NO
 ```
+
+To see the app with an almost full disk, start it with
+`HEMDIFF_PRETEND_FREE_BYTES=1500000000` in its environment. The free space on
+screen is then that number, marked "free (pretend)". The setting changes
+nothing on the real disk, but
+**Free … Now** still deletes real folders.
 
 CI runs the same suites on macOS and Linux, plus a protocol test that drives the
 built `hemdiff` executable over MCP.

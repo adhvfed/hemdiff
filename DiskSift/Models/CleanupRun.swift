@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// The sections of the main window.
@@ -63,6 +64,8 @@ struct CleanupRun: Equatable {
     var wasStopped = false
     var freeBytesBefore: Int64?
     var freeBytesAfter: Int64?
+    /// Seconds from the click that started the cleanup to the first freed byte.
+    var startDelay: TimeInterval?
 
     /// 0...1. The scanned size is an estimate, so the bar never claims to be done early.
     var fraction: Double {
@@ -71,6 +74,19 @@ struct CleanupRun: Equatable {
         return min(0.99, max(0, Double(removedBytes) / Double(expectedBytes)))
     }
 
+}
+
+/// The moment of the click or key press that the app is handling right now, in seconds
+/// since the Mac started. A cleanup measures from it how long its first delete took.
+@MainActor
+enum ClickTime {
+    static var current: TimeInterval {
+        let now = ProcessInfo.processInfo.systemUptime
+        // An action that no fresh event caused, such as one sent by an assistive app,
+        // counts from now.
+        guard let event = NSApp.currentEvent, now - event.timestamp < 1, event.timestamp <= now else { return now }
+        return event.timestamp
+    }
 }
 
 /// The three kinds of thing the Clean Up list offers to delete.

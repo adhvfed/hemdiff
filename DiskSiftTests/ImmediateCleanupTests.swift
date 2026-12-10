@@ -63,12 +63,18 @@ final class ImmediateCleanupTests: XCTestCase {
         XCTAssertFalse(plan.shouldDelete(today, removedBytes: 60 * gigabyte))
     }
 
-    func testAToolCacheGoesFirstBecauseItNeedsNoGitCheck() {
+    func testTheQueueStartsWithTheLargestUnusedFolderThatCanStartAtOnce() {
         let target = folder("project/target", gigabytes: 30, usedDaysAgo: 20)
         let derivedData = folder("DerivedData/App-abc", .xcodeDerivedData, gigabytes: 4, usedDaysAgo: 20)
         let modules = folder("project/node_modules", .nodeModules, gigabytes: 1, usedDaysAgo: 20)
-        let plan = ImmediateCleanup(artifacts: [modules, target, derivedData], volume: disk(freeGigabytes: 200), now: now)
-        XCTAssertEqual(plan.queue, [derivedData, target, modules])
+        let today = folder("new/target", gigabytes: 50, usedDaysAgo: 0.1)
+        let plan = ImmediateCleanup(
+            artifacts: [modules, target, derivedData, today], volume: disk(freeGigabytes: 1), now: now)
+        XCTAssertEqual(plan.queue, [target, derivedData, modules, today])
+        XCTAssertEqual(
+            plan.queue { $0.id != target.id && $0.id != today.id }, [derivedData, target, modules, today])
+        XCTAssertEqual(plan.queue { $0.id == today.id }, plan.queue, "A newer folder never jumps the queue")
+        XCTAssertEqual(plan.queue { _ in false }, plan.queue)
     }
 
     func testTheCacheOfAnOpenAppIsLeftAlone() {
@@ -136,6 +142,31 @@ final class FreeSpaceNowTests: XCTestCase {
         XCTAssertGreaterThanOrEqual(try XCTUnwrap(model.run).removedBytes, Int64(megabyte))
         XCTAssertTrue(FileManager.default.fileExists(
             atPath: unused.projectURL.appendingPathComponent("Cargo.toml").path))
+    }
+
+    func testAFolderThatGitWasAskedAboutBeforehandIsDeletedWithoutStartingGit() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let unused = try target(in: fixture, project: "unused", megabytes: 1, usedDaysAgo: 30)
+        let git = Process()
+        git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        git.arguments = ["-C", unused.projectPath, "init", "-q"]
+        try git.run()
+        git.waitUntilExit()
+        XCTAssertEqual(git.terminationStatus, 0)
+        try save([unused], in: fixture)
+        let model = fixture.model(volume: disk(freeBytes: 100_000_000_000))
+        model.refreshVolume()
+
+        await model.askGitAboutUnusedFolders()
+        // Git stops with an error on this configuration. A folder that still needed Git
+        // would stay. The index file is not touched.
+        try Data("not a configuration".utf8).write(
+            to: unused.projectURL.appendingPathComponent(".git/config"))
+        await model.freeSpaceNow()
+
+        XCTAssertEqual(model.run?.failures, [])
+        XCTAssertFalse(FileManager.default.fileExists(atPath: unused.path))
     }
 
     func testOnAFullDiskItDeletesNewFoldersOldestFirstAndStopsWhenThereIsRoom() async throws {
@@ -214,5 +245,37 @@ final class FreeSpaceNowTests: XCTestCase {
         model.scanIfOutdated()
 
         XCTAssertFalse(model.isScanning)
+    }
+}
+
+/// When the "disk is almost full" alert is posted.
+final class DiskAlertScheduleTests: XCTestCase {
+    private let start = Date(timeIntervalSince1970: 1_800_000_000)
+
+    func testTheAlertIsDueOnceWhenTheDiskBecomesAlmostFull() {
+        var schedule = DiskAlertSchedule()
+        XCTAssertFalse(schedule.isDue(pressure: .low, canFree: true, now: start))
+        XCTAssertTrue(schedule.isDue(pressure: .critical, canFree: true, now: start.addingTimeInterval(2)))
+        XCTAssertFalse(schedule.isDue(pressure: .critical, canFree: true, now: start.addingTimeInterval(4)))
+        XCTAssertFalse(schedule.isDue(pressure: .critical, canFree: true, now: start.addingTimeInterval(3600)))
+    }
+
+    func testTheAlertIsDueAgainWhenTheDiskFillsUpASecondTime() {
+        var schedule = DiskAlertSchedule()
+        XCTAssertTrue(schedule.isDue(pressure: .critical, canFree: true, now: start))
+        XCTAssertFalse(schedule.isDue(pressure: .fine, canFree: true, now: start.addingTimeInterval(60)))
+        XCTAssertTrue(schedule.isDue(pressure: .critical, canFree: true, now: start.addingTimeInterval(3600)))
+    }
+
+    func testFreeSpaceThatMovesAroundTheLimitDoesNotRepeatTheAlertWithinTenMinutes() {
+        var schedule = DiskAlertSchedule()
+        XCTAssertTrue(schedule.isDue(pressure: .critical, canFree: true, now: start))
+        XCTAssertFalse(schedule.isDue(pressure: .low, canFree: true, now: start.addingTimeInterval(10)))
+        XCTAssertFalse(schedule.isDue(pressure: .critical, canFree: true, now: start.addingTimeInterval(20)))
+    }
+
+    func testNoAlertWhenThereIsNothingToFree() {
+        var schedule = DiskAlertSchedule()
+        XCTAssertFalse(schedule.isDue(pressure: .critical, canFree: false, now: start))
     }
 }

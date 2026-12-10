@@ -23,7 +23,8 @@ struct DiskSiftApp: App {
                 Divider()
                 Toggle("Show Menu Bar Icon", isOn: $showsMenuBarExtra)
                 Button("Free Space Now") {
-                    Task { await model.freeSpaceNow() }
+                    let clickedAt = ClickTime.current
+                    Task { await model.freeSpaceNow(clickedAt: clickedAt) }
                 }
                 .keyboardShortcut(.delete, modifiers: [.command, .shift])
                 .disabled(model.immediateCleanup.isEmpty || model.isCleanupBlocked || model.isShowingSetup)

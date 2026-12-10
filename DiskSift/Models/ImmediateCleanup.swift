@@ -31,11 +31,6 @@ struct ImmediateCleanup: Equatable {
             }
         }
         unused.sort { $0.allocatedBytes > $1.allocatedBytes }
-        // A tool cache needs no Git check, and that check starts a process. With one in
-        // front, the first bytes are freed without waiting for anything.
-        if let cache = unused.firstIndex(where: { $0.kind.isKnownContainerArtifact }), cache > 0 {
-            unused.insert(unused.remove(at: cache), at: 0)
-        }
         recent.sort { ($0.lastUsedAt ?? limit) < ($1.lastUsedAt ?? limit) }
         self.unused = unused
         self.recent = recent
@@ -45,6 +40,18 @@ struct ImmediateCleanup: Equatable {
 
     /// Every folder that can be deleted, in the order it is tried.
     var queue: [Artifact] { unused + recent }
+
+    /// The queue with the largest unused folder that `startsAtOnce` accepts moved to the
+    /// front. Some folders need a Git process before they can be deleted, and a process
+    /// takes long to start on a machine that is out of disk. With a folder in front that
+    /// needs none, the first bytes are freed without waiting for anything.
+    func queue(startingWith startsAtOnce: (Artifact) -> Bool) -> [Artifact] {
+        var queue = queue
+        if let first = unused.firstIndex(where: startsAtOnce), first > 0 {
+            queue.insert(queue.remove(at: first), at: 0)
+        }
+        return queue
+    }
 
     /// The folders that are deleted when every folder has the size the scan measured.
     var expected: [Artifact] {

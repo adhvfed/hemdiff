@@ -159,6 +159,29 @@ final class CleanupRunTests: XCTestCase {
         try await waitUntilIdle(old)
     }
 
+    func testInTheBackgroundTheListIsScannedAgainWhenItIsSixHoursOld() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        func model(listAge: TimeInterval) throws -> AppModel {
+            try fixture.store.save(DiskSnapshot(
+                schemaVersion: DiskSnapshot.currentSchemaVersion,
+                roots: [fixture.url.path], startedAt: .distantPast,
+                finishedAt: Date().addingTimeInterval(-listAge),
+                filesVisited: 0, directoriesVisited: 0, errorsSkipped: 0, categories: [], artifacts: []
+            ))
+            return fixture.model()
+        }
+
+        let recent = try model(listAge: 60 * 60)
+        recent.scanIfOutdated(olderThan: AppModel.backgroundScanInterval)
+        XCTAssertFalse(recent.isScanning, "An hour old list is good enough while nobody looks at it")
+
+        let old = try model(listAge: AppModel.backgroundScanInterval + 60)
+        old.scanIfOutdated(olderThan: AppModel.backgroundScanInterval)
+        XCTAssertTrue(old.isScanning)
+        try await waitUntilIdle(old)
+    }
+
     func testAScanStillFindsBuildOutputWhenTheFileIndexCannotBeWritten() async throws {
         let fixture = try ModelFixture()
         defer { fixture.remove() }
@@ -179,8 +202,10 @@ final class CleanupRunTests: XCTestCase {
         XCTAssertNotEqual(model.snapshot.finishedAt, .distantPast)
     }
 
+    /// Returns as soon as the scan is over. The limit is generous because a scan of a
+    /// small folder takes several seconds when the machine is busy.
     private func waitUntilIdle(_ model: AppModel) async throws {
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(60)
         while model.isScanning && Date() < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }

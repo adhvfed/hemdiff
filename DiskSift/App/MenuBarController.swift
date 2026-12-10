@@ -13,14 +13,18 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
     private var volumeObservation: AnyCancellable?
     private var openMainWindow: (() -> Void)?
     private weak var model: AppModel?
+    private let diskAlert: DiskAlert?
+    private var wasLaunchedAtLogin = false
 
     override convenience init() {
-        self.init(defaults: .standard, autosaveName: "HemdiffQuickActions")
+        self.init(defaults: .standard, autosaveName: "HemdiffQuickActions", diskAlert: DiskAlert())
     }
 
-    init(defaults: UserDefaults, autosaveName: String) {
+    /// Without `diskAlert` nothing asks macOS for the permission to show notifications.
+    init(defaults: UserDefaults, autosaveName: String, diskAlert: DiskAlert? = nil) {
         self.defaults = defaults
         self.autosaveName = autosaveName
+        self.diskAlert = diskAlert
         super.init()
         diagnose("init")
     }
@@ -32,6 +36,8 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
         popover.delegate = self
         updateVisibility()
         diagnose("install")
+        diskAlert?.install(model: model, openMainWindow: openMainWindow)
+        closeWindowAfterLogin()
         volumeObservation = model.$volume
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.updateFreeSpaceText() }
@@ -130,6 +136,16 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         updateVisibility()
+        wasLaunchedAtLogin = LoginItem.wasLaunchedAtLogin
+        closeWindowAfterLogin()
+    }
+
+    /// Started by macOS at login, Hemdiff stays in the menu bar and shows no window.
+    /// The window must have appeared once, because it hands over the action that opens it.
+    private func closeWindowAfterLogin() {
+        guard wasLaunchedAtLogin, model != nil, statusItem != nil else { return }
+        wasLaunchedAtLogin = false
+        MainWindow.existing()?.close()
     }
 
     @objc private func togglePanel() {

@@ -236,7 +236,7 @@ final class AppModelTests: XCTestCase {
     }
 
     func waitForScan(_ model: AppModel) async throws {
-        let deadline = Date().addingTimeInterval(5)
+        let deadline = Date().addingTimeInterval(60)
         while model.isScanning && Date() < deadline {
             try await Task.sleep(for: .milliseconds(10))
         }

@@ -151,7 +151,7 @@ struct DiskHeader: View {
                         .monospacedDigit().contentTransition(.numericText())
                         .foregroundStyle(DiskSiftTheme.color(for: model.pressure))
                         .lineLimit(1).fixedSize()
-                    Text("free").font(.system(size: 20, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
+                    Text(VolumeMonitor.isPretending ? "free (pretend)" : "free").font(.system(size: 20, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
                     Spacer(minLength: 12)
                     Text("\(ByteText.compact(volume.usedBytes)) used of \(ByteText.compact(volume.totalBytes))")
                         .font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
