@@ -29,6 +29,9 @@ public final class CleanupProgress: @unchecked Sendable {
 
   public init() {}
 
+  /// The bytes freed so far. Cheaper than `state` when only this number is needed.
+  public var removedBytes: Int64 { removal.removedBytes }
+
   public var state: State {
     lock.lock()
     var copy = current
@@ -184,13 +187,47 @@ public struct InteractiveCleanup: Sendable {
       preparationFailures: [:], serviceID: serviceID)
   }
 
+  /// Asks Git, for each folder, whether any file in it is tracked. This starts one Git
+  /// process per folder, so it belongs in the background, before a cleanup is needed.
+  ///
+  /// The result holds the folders with no tracked file, each with the index stamp the
+  /// answer is true for. Pass it to `deleteNow`. Folders outside a repository are left out,
+  /// because they need no Git process at all.
+  public func untrackedProofs(
+    for artifacts: [Artifact], cancelled: () -> Bool = { false }
+  ) -> [Artifact.ID: GitIndexStamp] {
+    var proofs: [Artifact.ID: GitIndexStamp] = [:]
+    for artifact in artifacts where !artifact.kind.isKnownContainerArtifact {
+      if cancelled() { break }
+      guard let before = GitIndexStamp.current(forFolderAt: artifact.projectURL),
+        (try? HostCommand.refuseTracked(artifact, cancelled: cancelled)) != nil,
+        // An index that changed while Git ran may not be the one Git read.
+        GitIndexStamp.current(forFolderAt: artifact.projectURL) == before
+      else { continue }
+      proofs[artifact.id] = before
+    }
+    return proofs
+  }
+
+  /// True when `deleteNow` can start on this folder without a Git process: a tool cache,
+  /// a folder outside every repository, or a folder whose proof still holds.
+  public func startsWithoutGit(_ artifact: Artifact, untracked: [Artifact.ID: GitIndexStamp]) -> Bool {
+    if artifact.kind.isKnownContainerArtifact { return true }
+    guard let proof = untracked[artifact.id] else { return !HostCommand.isInRepository(artifact) }
+    return GitIndexStamp.current(forFolderAt: artifact.projectURL) == proof
+  }
+
   /// Deletes folders one after another without a review, starting with the first one at once.
   ///
   /// Each folder gets the checks of a reviewed cleanup right before it is deleted, so
   /// nothing is inspected up front. `shouldDelete` is asked before each folder. A folder
   /// it declines is left alone and is in neither the removed nor the failed set.
+  ///
+  /// `untracked` comes from `untrackedProofs`. For a folder whose proof still holds, the
+  /// answer from Git is reused. For every other folder Git is asked again.
   public func deleteNow(
-    _ artifacts: [Artifact], progress: CleanupProgress? = nil,
+    _ artifacts: [Artifact], untracked: [Artifact.ID: GitIndexStamp] = [:],
+    progress: CleanupProgress? = nil,
     shouldDelete: (Artifact) -> Bool = { _ in true },
     cancelled: () -> Bool = { false }
   ) -> ReclaimResult {
@@ -213,7 +250,7 @@ public struct InteractiveCleanup: Sendable {
           }
           do {
             try validator.validate(artifact)
-            if !artifact.kind.isKnownContainerArtifact {
+            if !startsWithoutGit(artifact, untracked: untracked) {
               try HostCommand.refuseTracked(artifact, cancelled: cancelled)
             }
             let current = try ArtifactFilesystem.snapshot(

@@ -47,17 +47,20 @@ struct HostCommand {
     defer { hmd_free(output) }
     return (code, Data(bytes: output, count: count))
   }
-  static func refuseTracked(_ artifact: Artifact, cancelled: () -> Bool = { false }) throws {
+  /// True when the project folder or a folder above it holds `.git`.
+  static func isInRepository(_ artifact: Artifact) -> Bool {
     var ancestor = artifact.projectURL
-    var hasRepository = false
     while ancestor.path != "/" {
       if FileManager.default.fileExists(atPath: ancestor.appendingPathComponent(".git").path) {
-        hasRepository = true
-        break
+        return true
       }
       ancestor.deleteLastPathComponent()
     }
-    guard hasRepository else { return }
+    return false
+  }
+
+  static func refuseTracked(_ artifact: Artifact, cancelled: () -> Bool = { false }) throws {
+    guard isInRepository(artifact) else { return }
     let result = try run(
       [
         "/usr/bin/git", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c",

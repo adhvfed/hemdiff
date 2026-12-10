@@ -413,4 +413,97 @@ final class InteractiveCleanupTests: XCTestCase {
     XCTAssertTrue(FileManager.default.fileExists(atPath: second.path))
   }
 
+  // MARK: Reusing an answer from Git
+
+  private func git(_ arguments: String..., in project: URL) throws {
+    let result = try HostCommand.run(["/usr/bin/git", "-C", project.path] + arguments)
+    XCTAssertEqual(result.0, 0, "git \(arguments.joined(separator: " "))")
+  }
+
+  func testProofsCoverOnlyFoldersInARepositoryThatHoldNoTrackedFile() throws {
+    let (home, tracked) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let untracked = try nodeModules(in: tracked.projectURL)
+    try git("init", "-q", in: tracked.projectURL)
+    try git("add", ".next/output", in: tracked.projectURL)
+    let (otherHome, outside) = try fixture()
+    defer { try? FileManager.default.removeItem(at: otherHome) }
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+
+    let proofs = service.untrackedProofs(for: [tracked, untracked, outside])
+
+    XCTAssertEqual(Set(proofs.keys), [untracked.id])
+    XCTAssertTrue(service.startsWithoutGit(untracked, untracked: proofs))
+    XCTAssertFalse(service.startsWithoutGit(tracked, untracked: proofs))
+    XCTAssertTrue(
+      service.startsWithoutGit(outside, untracked: proofs), "Outside a repository Git is never started")
+  }
+
+  func testDeleteNowDoesNotStartGitWhileTheProofHolds() throws {
+    let (home, first) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let second = try nodeModules(in: first.projectURL)
+    try git("init", "-q", in: first.projectURL)
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+    let proofs = service.untrackedProofs(for: [first])
+    // Git stops with an error on this configuration, so a folder that still needs Git
+    // cannot be deleted. The index file is not touched.
+    try Data("not a configuration".utf8).write(
+      to: first.projectURL.appendingPathComponent(".git/config"))
+
+    let result = service.deleteNow([first, second], untracked: proofs)
+
+    XCTAssertEqual(result.reclaimedIDs, [first.id])
+    XCTAssertFalse(FileManager.default.fileExists(atPath: first.path))
+    XCTAssertNotNil(result.failures[second.id], "The folder without a proof still needs Git")
+    XCTAssertTrue(FileManager.default.fileExists(atPath: second.path))
+  }
+
+  func testDeleteNowAsksGitAgainWhenTheIndexChangedAfterTheProof() throws {
+    let (home, artifact) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    try git("init", "-q", in: artifact.projectURL)
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+    let proofs = service.untrackedProofs(for: [artifact])
+    XCTAssertNotNil(proofs[artifact.id])
+    try git("add", ".next/output", in: artifact.projectURL)
+
+    let result = service.deleteNow([artifact], untracked: proofs)
+
+    XCTAssertTrue(result.failures[artifact.id]?.contains("Git-tracked") == true)
+    XCTAssertEqual(
+      try String(contentsOf: artifact.url.appendingPathComponent("output"), encoding: .utf8), "original")
+  }
+
+  func testTheStampOfALinkedWorktreeIsTheOneOfItsOwnIndex() throws {
+    let (home, artifact) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let project = artifact.projectURL
+    try git("init", "-q", in: project)
+    try git("add", "package.json", in: project)
+    try git(
+      "-c", "user.name=Test", "-c", "user.email=test@example.com", "commit", "-q", "-m", "First",
+      in: project)
+    let worktree = home.appendingPathComponent("linked")
+    try git("worktree", "add", "-q", worktree.path, in: project)
+
+    let main = try XCTUnwrap(GitIndexStamp.current(forFolderAt: project))
+    let linked = try XCTUnwrap(GitIndexStamp.current(forFolderAt: worktree.appendingPathComponent("src")))
+    XCTAssertTrue(main.path.hasSuffix("/project/.git/index"), main.path)
+    XCTAssertTrue(linked.path.hasSuffix("/project/.git/worktrees/linked/index"), linked.path)
+
+    try Data("new".utf8).write(to: worktree.appendingPathComponent("new.txt"))
+    try git("add", "new.txt", in: worktree)
+    XCTAssertNotEqual(GitIndexStamp.current(forFolderAt: worktree), linked)
+    XCTAssertEqual(GitIndexStamp.current(forFolderAt: project), main)
+  }
+
+  func testAFolderOutsideEveryRepositoryHasNoStamp() throws {
+    let (home, artifact) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    XCTAssertNil(GitIndexStamp.current(forFolderAt: artifact.projectURL))
+  }
 }
