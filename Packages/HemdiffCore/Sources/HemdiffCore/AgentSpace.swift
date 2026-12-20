@@ -170,7 +170,7 @@ extension AgentArtifactService {
         throw AgentServiceError.refused("The age must be zero or more seconds.")
       }
     }
-    let config = try state.locked { try state.configuration() }
+    let config = try state.configuration()
     let inventory = try inventory(config: config, cancelled: cancelled)
     if inventory.cancelled { throw CancellationError() }
     let disk = try diskSpace()
@@ -216,7 +216,7 @@ extension AgentArtifactService {
     if let under, under.first != "/" {
       throw AgentServiceError.refused("The folder to clean inside must be an absolute path.")
     }
-    let config = try state.locked { try state.configuration() }
+    let config = try state.configuration()
     let age = max(request.olderThan, config.minimumAge ?? 0, quietInterval)
     let inventory = try inventory(
       config: config, filter: ScanFilter(kinds: request.kinds, under: under), cancelled: cancelled)

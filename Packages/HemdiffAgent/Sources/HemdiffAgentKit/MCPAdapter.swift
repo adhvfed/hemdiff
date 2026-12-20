@@ -152,7 +152,7 @@ public enum MCPAdapter {
         let result: CallTool.Result
         switch params.name {
         case "status":
-          result = try await response(worker.run { service, _ in try service.status() })
+          result = try await response(worker.runReadOnly { try $0.status() })
         case "inventory":
           let limit = try args.limit()
           if let cursor = try args.optionalString("cursor") {
@@ -183,9 +183,7 @@ public enum MCPAdapter {
         case "disk_space":
           let path = try args.absolutePath("path")
           result = try await response(
-            worker.run { service, _ in
-              try service.diskSpace(at: path.map { URL(fileURLWithPath: $0) })
-            })
+            worker.runReadOnly { try $0.diskSpace(at: path.map { URL(fileURLWithPath: $0) }) })
         case "reclaimable_space":
           let age = try args.minutes("older_than_minutes")
           result = try await response(

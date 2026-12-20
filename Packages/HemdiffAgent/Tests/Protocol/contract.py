@@ -63,7 +63,7 @@ class Contract(unittest.TestCase):
         result = subprocess.run([BINARY, '--state-directory', str(self.state), *args], capture_output=True, timeout=45)
         self.assertEqual(result.returncode == 0, success, result.stderr.decode())
         return json.loads(result.stdout if success else result.stderr)
-    def test_parallel_status_and_inventory_are_serialized(self):
+    def test_parallel_status_and_inventory_both_answer(self):
         client = Client(self.state)
         try:
             for request_id, name in [(80, 'status'), (81, 'inventory')]:

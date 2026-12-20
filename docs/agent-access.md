@@ -121,8 +121,11 @@ connection as “nothing happened.” Retrying a completed plan returns its rece
 interrupted or partial work is never silently resumed.
 
 Only one filesystem operation runs in a server session at once. Concurrent calls
-enter a bounded, cancellable FIFO queue. Cross-process
-serialization is independently enforced by the core state lock. Input frames are
+enter a bounded, cancellable FIFO queue. `status` and `disk_space` only read, so
+they skip the queue and answer while a long scan or delete runs. Across
+processes, the core state lock lets one change run at a time. Reading the
+configuration needs no lock, so `status`, `disk_space`, `inventory` and
+`reclaimable_space` work while another process holds it. Input frames are
 limited to 1 MiB with a 16-frame queue and at most 16 outstanding requests;
 overflow closes the session. The official
 MCP Swift SDK handles negotiation, method routing and cancellation. Stdout carries
@@ -292,6 +295,6 @@ combined with a quiet interval and recursive revalidation, not a claim that a ne
 build cannot start.
 
 Within one MCP session, operations run sequentially through a FIFO queue with at
-most eight waiting requests and a 30-second queue wait limit. Parallel status and
-inventory requests work normally. Queued requests are cancellable; shutdown
+most eight waiting requests and a 30-second queue wait limit. `status` and
+`disk_space` run at once, beside the queue. Queued requests are cancellable; shutdown
 cancels and drains active work before exiting.

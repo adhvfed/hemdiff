@@ -25,14 +25,32 @@ final class AgentState {
       throw AgentServiceError.refused("State must be an owned private directory with mode 0700")
     }
     directory = DirectoryDescriptor(ownedFD: fd)
-    try locked {
-      removeAbandonedWrites()
+    removeAbandonedWrites()
+    try createConfigurationIfMissing()
+    _ = try configuration()
+  }
+  /// Two processes can open a new state folder at the same moment, such as two calls of one
+  /// MCP session. The one that finds the lock taken waits up to two seconds, because creating
+  /// the file takes only milliseconds.
+  private func createConfigurationIfMissing() throws {
+    let deadline = Date().addingTimeInterval(2)
+    while !exists("configuration.json") {
+      let fd = hmd_lock(directory.fd)
+      guard fd >= 0 else {
+        guard Date() < deadline else {
+          throw AgentServiceError.refused(
+            "Another Hemdiff operation is running, or its lock is insecure")
+        }
+        Thread.sleep(forTimeInterval: 0.01)
+        continue
+      }
+      defer { _ = hmd_close(fd) }
+      // Another process may have created it while this one waited for the lock.
       if !exists("configuration.json") {
         try write(
           AgentConfiguration(hostID: UUID().uuidString, machineBinding: try Self.machineBinding()),
           to: "configuration.json")
       }
-      _ = try configuration()
     }
   }
   /// `hmd_write` writes to `.write-<pid>-<nonce>` and renames it. A process killed in between
@@ -64,6 +82,7 @@ final class AgentState {
     defer { _ = hmd_close(fd) }
     return try work()
   }
+  /// Needs no lock: `hmd_write` replaces the file by a rename, so a read sees a whole file.
   func configuration() throws -> AgentConfiguration {
     let config: AgentConfiguration = try read("configuration.json")
     guard config.version == 1, UUID(uuidString: config.hostID) != nil else {

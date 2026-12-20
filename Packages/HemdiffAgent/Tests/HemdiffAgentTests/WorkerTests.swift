@@ -99,4 +99,42 @@ import XCTest
     XCTAssertLessThan(processor, 0.4, "Shutdown used \(processor) s of processor time")
     _ = try? await work.value
   }
+  func testDiskSpaceAndStatusAnswerWhileALongCallRuns() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "hemdiff-worker-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let worker = ServiceWorker(directory: directory)
+    let started = CancellationFlag()
+    let release = CancellationFlag()
+    let long = Task {
+      try await worker.run { _, _ in
+        started.cancel()
+        while !release.cancelled { Thread.sleep(forTimeInterval: 0.005) }
+        return true
+      }
+    }
+    while !started.cancelled { try await Task.sleep(for: .milliseconds(5)) }
+    let answered = CancellationFlag()
+    let reads = Task {
+      let space = try await worker.runReadOnly { try $0.diskSpace() }
+      let status = try await worker.runReadOnly { try $0.status() }
+      answered.cancel()
+      return (space.totalBytes, status.hostID)
+    }
+    let deadline = ContinuousClock.now.advanced(by: .seconds(3))
+    while !answered.cancelled && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(10))
+    }
+    XCTAssertTrue(answered.cancelled, "disk_space and status waited for the long call")
+    release.cancel()
+    _ = try await long.value
+    let (total, host) = try await reads.value
+    XCTAssertGreaterThan(total, 0)
+    XCTAssertFalse(host.isEmpty)
+    await worker.shutdown()
+    do {
+      _ = try await worker.runReadOnly { try $0.diskSpace() }
+      XCTFail("Accepted a read after shutdown")
+    } catch is CancellationError {}
+  }
 }

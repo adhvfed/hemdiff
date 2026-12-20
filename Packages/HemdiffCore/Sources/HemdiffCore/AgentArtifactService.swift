@@ -44,12 +44,10 @@ public final class AgentArtifactService {
     #endif
   }
   public func status() throws -> AgentStatus {
-    try state.locked {
-      let config = try state.configuration()
-      return AgentStatus(
-        version: config.version, hostID: config.hostID, roots: config.roots,
-        minimumAge: config.minimumAge)
-    }
+    let config = try state.configuration()
+    return AgentStatus(
+      version: config.version, hostID: config.hostID, roots: config.roots,
+      minimumAge: config.minimumAge)
   }
   /// The longest minimum age the owner can set: 30 days.
   public static let longestMinimumAge: TimeInterval = 30 * 86_400
@@ -121,8 +119,7 @@ public final class AgentArtifactService {
     }
   }
   public func inventory(cancelled: () -> Bool = { false }) throws -> ArtifactInventory {
-    let config = try state.locked { try state.configuration() }
-    return try inventory(config: config, cancelled: cancelled)
+    try inventory(config: state.configuration(), cancelled: cancelled)
   }
   func inventory(config: AgentConfiguration, filter: ScanFilter? = nil, cancelled: () -> Bool) throws
     -> ArtifactInventory

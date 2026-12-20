@@ -1,4 +1,5 @@
 import Foundation
+import HemdiffPOSIX
 import XCTest
 
 @testable import HemdiffCore
@@ -359,11 +360,35 @@ final class AgentServiceTests: XCTestCase {
     XCTAssertFalse(FileManager.default.fileExists(atPath: abandoned.path))
     XCTAssertTrue(FileManager.default.fileExists(atPath: recent.path))
   }
-  func testConcurrentOperationRefused() throws {
+  func testOpeningANewStateFolderWaitsWhileAnotherProcessCreatesIt() throws {
+    let base = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "hemdiff-new-state-\(UUID().uuidString)")
+    defer { try? FileManager.default.removeItem(at: base) }
+    let state = PathSafety.physicalSystemPath(base.appendingPathComponent("state"))
+    let directory = state.path.withCString { hmd_private_directory($0) }
+    XCTAssertGreaterThanOrEqual(directory, 0)
+    defer { _ = hmd_close(directory) }
+    // The lock of a process that is creating the configuration at this moment.
+    let lock = hmd_lock(directory)
+    XCTAssertGreaterThanOrEqual(lock, 0)
+    DispatchQueue.global().asyncAfter(deadline: .now() + 0.2) { _ = hmd_close(lock) }
+
+    XCTAssertNoThrow(try AgentState(url: state))
+  }
+  func testReadsAnswerWhileAnotherOperationHoldsTheStateLockAndChangesAreRefused() throws {
     let f = try Fixture()
     defer { f.cleanup() }
-    let state = try AgentState(url: f.state)
-    try state.locked { XCTAssertThrowsError(try f.service.status()) }
+    let holder = try AgentState(url: f.state)
+    try holder.locked {
+      let second = try AgentArtifactService(
+        stateDirectory: f.state, activityChecker: TestActivity(state: .noDetectedActivity))
+      XCTAssertEqual(try second.status().roots.map(\.id), [f.rootID])
+      XCTAssertGreaterThan(try second.diskSpace(at: f.root).totalBytes, 0)
+      XCTAssertEqual(try second.inventory().candidates.count, 1)
+      XCTAssertEqual(try second.reclaimable().deletableFolders, 0)
+      XCTAssertThrowsError(try second.setMinimumAge(600))
+      XCTAssertThrowsError(try f.service.grant(rootID: f.rootID, kinds: [.nextBuild]))
+    }
   }
   func testCancelledInventoryAndPlanningDoNotMutate() throws {
     let f = try Fixture()
