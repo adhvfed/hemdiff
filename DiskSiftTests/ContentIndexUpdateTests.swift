@@ -20,6 +20,21 @@ final class ContentIndexUpdateTests: XCTestCase {
         XCTAssertEqual(Set(inventory.summaries.flatMap(\.largestItems).map(\.path)), ["/root/a%_other", "/root/aX_"])
     }
 
+    func testAPageLeavesOutTheFilesOfMoreThanAThousandDeletedFolders() throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("index-test-\(UUID()).sqlite").path
+        defer { try? FileManager.default.removeItem(atPath: path) }
+        let index = try ContentIndex(path: path, create: true)
+        for name in ["/root/kept/file", "/root/deleted-7/file", "/root/deleted-1499/nested/file"] {
+            try index.append(ContentItem(path: name, kind: .other, allocatedBytes: 10, modifiedAt: nil, isPackage: false))
+        }
+        try index.finish()
+        let deleted = (0..<1500).map { "/root/deleted-\($0)" }
+
+        let page = try index.page(kinds: [], search: "", order: .size, offset: 0, limit: 10, excluding: deleted)
+
+        XCTAssertEqual(page.items.map(\.path), ["/root/kept/file"])
+    }
+
     func testReclassificationUsesIndexWithoutReadingMissingFilesAndRunsOnlyOnce() throws {
         let path = FileManager.default.temporaryDirectory.appendingPathComponent("index-test-\(UUID()).sqlite").path
         defer { try? FileManager.default.removeItem(atPath: path) }

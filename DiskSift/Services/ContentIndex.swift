@@ -166,6 +166,16 @@ final class ContentIndex {
         _ = try? rows("SELECT 1 FROM files LIMIT 1", values: []) { _ in 0 }
     }
 
+    /// One condition that holds when every one of `conditions` holds.
+    ///
+    /// The conditions are joined in halves. SQLite refuses a condition that is nested more
+    /// than 1000 deep, and a plain chain of ANDs is nested once for every condition in it.
+    private static func allOf(_ conditions: ArraySlice<String>) -> String {
+        guard conditions.count > 1 else { return conditions.first ?? "1" }
+        let middle = conditions.startIndex + conditions.count / 2
+        return "(" + allOf(conditions[..<middle]) + " AND " + allOf(conditions[middle...]) + ")"
+    }
+
     func page(kinds: Set<ContentKind>, search: String, order: FileOrder, offset: Int, limit: Int = 250, excluding removedPaths: [String] = []) throws -> ContentPage {
         let types = kinds.map(\.rawValue).sorted()
         var predicates: [String] = []
@@ -182,7 +192,7 @@ final class ContentIndex {
             predicates.append("NOT (path = ? OR (path >= ? AND path < ?))")
             values += [removed, removed + "/", removed + "0"]
         }
-        let whereClause = predicates.isEmpty ? "" : " WHERE " + predicates.joined(separator: " AND ")
+        let whereClause = predicates.isEmpty ? "" : " WHERE " + Self.allOf(predicates[...])
         let ordering: String
         switch order {
         case .size: ordering = "bytes DESC, path"
