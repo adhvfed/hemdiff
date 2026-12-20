@@ -371,11 +371,11 @@ struct ArtifactFilesystem {
       throw AgentServiceError.refused("Artifact changed before deletion")
     }
     var removed: Int64 = 0
-    var remainingNodes = stamp.nodes
-    // Build once: dependency trees can contain thousands of hardlinks.
-    let aliasesByInode = Dictionary(grouping: stamp.nodes.filter { $0.value.regular && $0.value.links > 1 }) {
-      "\($0.value.device):\($0.value.inode)"
-    }.mapValues { $0.map(\.key) }
+    struct Inode: Hashable { let device: UInt64, inode: UInt64 }
+    // An unlink changes the link count and change time of every other name of the file. The
+    // stamp after the last unlink is kept once per file. A package manager such as pnpm links
+    // one file under thousands of names.
+    var linkedAfterUnlink: [Inode: NodeStamp] = [:]
     func walk(_ directory: DirectoryDescriptor, _ relative: String, depth: Int) throws {
       if cancelled() { throw CancellationError() }
       guard depth <= maximumDepth else {
@@ -384,7 +384,15 @@ struct ArtifactFilesystem {
       for name in try directory.names() {
         if cancelled() { throw CancellationError() }
         let path = relative.isEmpty ? name : relative + "/" + name
-        guard let expected = remainingNodes[path], try directory.stat(name) == expected else {
+        guard var expected = stamp.nodes[path] else {
+          throw AgentServiceError.refused("New or changed entry preserved: \(path)")
+        }
+        if expected.regular, expected.links > 1,
+          let after = linkedAfterUnlink[Inode(device: expected.device, inode: expected.inode)]
+        {
+          expected = after
+        }
+        guard try directory.stat(name) == expected else {
           throw AgentServiceError.refused("New or changed entry preserved: \(path)")
         }
         if expected.directory {
@@ -417,10 +425,8 @@ struct ArtifactFilesystem {
             after.mtimeNanoseconds == expected.mtimeNanoseconds,
             after.links + 1 == expected.links
           else { throw AgentServiceError.refused("Hardlinked file changed during cleanup") }
-          // Unlink changes ctime/nlink on every remaining name for this inode. Use the
-          // post-unlink descriptor stamp only after verifying content metadata is unchanged.
-          let aliases = aliasesByInode["\(expected.device):\(expected.inode)"] ?? []
-          for key in aliases { remainingNodes[key] = after }
+          // The stamp after the unlink is used only once its content metadata matched.
+          linkedAfterUnlink[Inode(device: expected.device, inode: expected.inode)] = after
         }
         removed = removed.addingClamped(expected.allocatedBytes)
       }

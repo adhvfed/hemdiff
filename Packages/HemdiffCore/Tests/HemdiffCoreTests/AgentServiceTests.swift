@@ -452,6 +452,24 @@ final class AgentServiceTests: XCTestCase {
     XCTAssertEqual(try f.execute(plan).outcome, .completed)
     XCTAssertEqual(try Data(contentsOf: external), Data(repeating: 42, count: 4096))
   }
+  func testDeletingOneFileWithThousandsOfNamesStaysFast() throws {
+    let f = try Fixture()
+    defer { f.cleanup() }
+    let original = f.output.appendingPathComponent("chunk")
+    for index in 0..<6_000 {
+      try FileManager.default.linkItem(at: original, to: f.output.appendingPathComponent("name-\(index)"))
+    }
+    let candidate = try XCTUnwrap(f.service.inventory().candidates.first)
+    let stamp = try ArtifactFilesystem.snapshot(
+      candidate.artifact, quietInterval: 0, now: Date(), cancelled: { false })
+    let start = Date()
+    _ = try ArtifactFilesystem.remove(candidate.artifact, stamp: stamp, cancelled: { false })
+    let seconds = Date().timeIntervalSince(start)
+    print("Removing 6,000 names of one file took \(seconds) seconds")
+    // Work that grows with the square of the names takes 20 seconds or more here.
+    XCTAssertLessThan(seconds, 5)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: f.output.path))
+  }
   func testPublicPlanExcludesPrivateManifestAndMarkerContents() throws {
     let f = try Fixture()
     defer { f.cleanup() }
