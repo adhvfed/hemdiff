@@ -2,9 +2,14 @@ import Darwin
 import Foundation
 
 enum ScanProcess {
+    /// How long a command may run. Spotlight answers within seconds. When its index is
+    /// being rebuilt it may not answer at all, and a scan that waits for it never ends.
+    static let defaultTimeout: TimeInterval = 120
+
     /// Drain stdout while waiting, discard stderr, and reap children on cancellation.
     /// A noisy command must never fill a pipe and stall the inventory indefinitely.
-    static func output(executable: String, arguments: [String]) throws -> Data {
+    /// A command that runs longer than `timeout` seconds is killed and counts as failed.
+    static func output(executable: String, arguments: [String], timeout: TimeInterval = defaultTimeout) throws -> Data {
         try Task.checkCancellation()
         let process = Process()
         let pipe = Pipe()
@@ -27,14 +32,17 @@ enum ScanProcess {
                 buffer.append(chunk)
             }
         }
-        // Wake immediately on exit; the timeout only bounds cancellation latency.
+        // Wake immediately on exit; the short wait only bounds cancellation latency.
+        let deadline = ProcessInfo.processInfo.systemUptime + timeout
         while terminated.wait(timeout: .now() + .milliseconds(20)) == .timedOut {
-            if Task.isCancelled {
+            let timedOut = ProcessInfo.processInfo.systemUptime >= deadline
+            if Task.isCancelled || timedOut {
                 // These are read-only system commands with no state to flush.
                 if process.isRunning { kill(process.processIdentifier, SIGKILL) }
                 process.waitUntilExit()
                 reader.wait()
-                throw CancellationError()
+                if Task.isCancelled { throw CancellationError() }
+                throw CocoaError(.fileReadUnknown)
             }
         }
         process.waitUntilExit()

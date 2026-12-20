@@ -13,6 +13,16 @@ final class ScanProcessTests: XCTestCase {
         XCTAssertThrowsError(try ScanProcess.output(executable: "/usr/bin/false", arguments: []))
     }
 
+    func testACommandThatRunsPastItsTimeLimitIsStopped() {
+        let started = Date()
+        XCTAssertThrowsError(
+            try ScanProcess.output(executable: "/bin/sleep", arguments: ["30"], timeout: 0.3)
+        ) { error in
+            XCTAssertFalse(error is CancellationError, "Nobody cancelled the scan. The command ran too long.")
+        }
+        XCTAssertLessThan(Date().timeIntervalSince(started), 5)
+    }
+
     func testCancellationStopsRunningChildPromptly() async throws {
         let started = Date()
         let task = Task.detached { try ScanProcess.output(executable: "/bin/sleep", arguments: ["30"]) }
