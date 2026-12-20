@@ -209,23 +209,21 @@ public struct TempLeftovers: Sendable {
   public func groups(
     of leftovers: [Leftover], cancelled: @Sendable () -> Bool = { false }
   ) -> [LeftoverGroup] {
-    let sizes = UnsafeMutablePointer<Int64>.allocate(capacity: max(1, leftovers.count))
-    defer { sizes.deallocate() }
-    for (index, leftover) in leftovers.enumerated() {
-      (sizes + index).initialize(to: leftover.fileBytes)
-    }
     let folders = leftovers.indices.filter { leftovers[$0].isFolder }
     let workers = Self.workers(for: folders.count)
     let base = folder.path + "/"
-    DispatchQueue.concurrentPerform(iterations: workers) { worker in
+    let measured = Self.onWorkers(workers) { worker -> [(index: Int, bytes: Int64)] in
+      var measured: [(index: Int, bytes: Int64)] = []
       for position in stride(from: worker, to: folders.count, by: workers) {
-        if cancelled() { return }
+        if cancelled() { break }
         let index = folders[position]
-        // Each index is written by one worker only.
-        sizes[index] =
-          (try? FastFilesystem.measureDirectory(atPath: base + leftovers[index].name))?.bytes ?? 0
+        let path = base + leftovers[index].name
+        measured.append((index, (try? FastFilesystem.measureDirectory(atPath: path))?.bytes ?? 0))
       }
+      return measured
     }
+    var sizes = leftovers.map(\.fileBytes)
+    for (index, bytes) in measured.joined() { sizes[index] = bytes }
 
     var groups: [LeftoverKind: (items: Int, bytes: Int64, newest: Date?)] = [:]
     for (index, leftover) in leftovers.enumerated() {
@@ -263,39 +261,34 @@ public struct TempLeftovers: Sendable {
     let user = hmd_uid()
 
     let workers = Self.workers(for: leftovers.count)
-    let partials = UnsafeMutablePointer<LeftoverRemoval>.allocate(capacity: workers)
-    partials.initialize(repeating: LeftoverRemoval(), count: workers)
-    defer {
-      partials.deinitialize(count: workers)
-      partials.deallocate()
-    }
-    DispatchQueue.concurrentPerform(iterations: workers) { worker in
-      // Each worker writes its own partial result only.
+    let partials = Self.onWorkers(workers) { worker -> LeftoverRemoval in
+      var partial = LeftoverRemoval()
       for position in stride(from: worker, to: leftovers.count, by: workers) {
         if cancelled() {
-          partials[worker].cancelled = true
-          return
+          partial.cancelled = true
+          break
         }
         let leftover = leftovers[position]
         switch remove(
           leftover, in: parent, user: user, runningOwners: runningOwners, cancelled: cancelled)
         {
         case let .removed(bytes):
-          partials[worker].removedItems += 1
-          partials[worker].removedBytes = partials[worker].removedBytes.addingClamped(bytes)
+          partial.removedItems += 1
+          partial.removedBytes = partial.removedBytes.addingClamped(bytes)
         case .inUse:
-          partials[worker].inUseItems += 1
+          partial.inUseItems += 1
         case let .left(bytes, reason):
-          partials[worker].removedBytes = partials[worker].removedBytes.addingClamped(bytes)
-          partials[worker].failures[leftover.name] = reason
+          partial.removedBytes = partial.removedBytes.addingClamped(bytes)
+          partial.failures[leftover.name] = reason
         case let .cancelled(bytes):
-          partials[worker].removedBytes = partials[worker].removedBytes.addingClamped(bytes)
-          partials[worker].cancelled = true
-          return
+          partial.removedBytes = partial.removedBytes.addingClamped(bytes)
+          partial.cancelled = true
+          return partial
         }
       }
+      return partial
     }
-    for worker in 0..<workers { result.add(partials[worker]) }
+    for partial in partials { result.add(partial) }
     return result
   }
 
@@ -364,6 +357,38 @@ public struct TempLeftovers: Sendable {
 
   private static func workers(for count: Int) -> Int {
     max(1, min(4, ProcessInfo.processInfo.activeProcessorCount, count))
+  }
+
+  /// Runs `body` once for each worker, each on its own thread, and returns what the workers
+  /// returned, in worker order.
+  private static func onWorkers<Partial: Sendable>(
+    _ count: Int, _ body: @Sendable (Int) -> Partial
+  ) -> [Partial] {
+    let partials = WorkerPartials<Partial>(count: count)
+    DispatchQueue.concurrentPerform(iterations: count) { worker in
+      partials.set(body(worker), for: worker)
+    }
+    return partials.all
+  }
+}
+
+/// What each worker of `TempLeftovers.onWorkers` returned, one slot for each worker.
+private final class WorkerPartials<Partial: Sendable>: @unchecked Sendable {
+  private let lock = NSLock()
+  private var slots: [Partial?]
+
+  init(count: Int) { slots = Array(repeating: nil, count: count) }
+
+  func set(_ partial: Partial, for worker: Int) {
+    lock.lock()
+    slots[worker] = partial
+    lock.unlock()
+  }
+
+  var all: [Partial] {
+    lock.lock()
+    defer { lock.unlock() }
+    return slots.compactMap { $0 }
   }
 }
 

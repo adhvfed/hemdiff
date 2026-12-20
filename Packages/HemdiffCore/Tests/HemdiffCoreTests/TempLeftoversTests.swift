@@ -69,6 +69,20 @@ final class TempLeftoversTests: XCTestCase {
     return lstat(url.path, &info) == 0
   }
 
+  /// The allocated bytes of a file, or of a folder and everything in it. A folder counts
+  /// its own blocks too, because some file systems give a folder a block.
+  private func bytesOnDisk(_ url: URL) -> Int64 {
+    var info = stat()
+    guard lstat(url.path, &info) == 0 else { return 0 }
+    var bytes = Int64(info.st_blocks) * 512
+    if info.st_mode & S_IFMT == S_IFDIR {
+      for name in (try? FileManager.default.contentsOfDirectory(atPath: url.path)) ?? [] {
+        bytes += bytesOnDisk(url.appendingPathComponent(name))
+      }
+    }
+    return bytes
+  }
+
   /// Only `runningOwner` runs.
   private func leftovers() -> TempLeftovers {
     let running = runningOwner
@@ -192,7 +206,7 @@ final class TempLeftoversTests: XCTestCase {
     let other = try makeFolder("playwright_chromiumdev_profile-abc123")
     let temp = leftovers()
     let scan = try temp.find()
-    let bytes = temp.groups(of: scan.leftovers).first?.allocatedBytes
+    let bytes = bytesOnDisk(file) + bytesOnDisk(folder)
 
     let removal = temp.remove(scan.leftovers)
 
@@ -406,10 +420,11 @@ final class TempLeftoversTests: XCTestCase {
     XCTAssertNil(looked.removal)
     XCTAssertEqual(looked.deletableItems, 1)
     XCTAssertTrue(exists(folder))
+    let bytes = bytesOnDisk(folder)
 
     let deleted = try LeftoverReport.make(in: temp, deleting: true, isRunning: { $0 == running })
     XCTAssertEqual(deleted.removal?.removedItems, 1)
-    XCTAssertEqual(deleted.removal?.removedBytes, looked.deletableBytes)
+    XCTAssertEqual(deleted.removal?.removedBytes, bytes)
     XCTAssertFalse(deleted.dryRun)
     XCTAssertFalse(exists(folder))
   }

@@ -45,7 +45,7 @@ struct ArtifactStamp: Codable, Equatable, Sendable {
       && markerDigests == other.markerDigests
   }
 }
-final class DirectoryDescriptor {
+final class DirectoryDescriptor: Sendable {
   let fd: Int32
   init(path: String) throws {
     fd = hmd_open_directory(PathSafety.physicalSystemPath(URL(fileURLWithPath: path)).path)
