@@ -812,7 +812,9 @@ final class AppModel: ObservableObject {
             noticeMessage = "Moved \(count) \(count == 1 ? "item" : "items") to Trash. Empty Trash to get the space back."
         }
         reportFileFailures(result)
-        trashSnapshot = await fileOperations.measureTrash()
+        // Measuring reads every file in the Trash. Until the Trash view was opened,
+        // nothing shows its size, so there is nothing to bring up to date.
+        if trashSnapshot.measuredAt != .distantPast { trashSnapshot = await fileOperations.measureTrash() }
         refreshVolume()
         isManagingFiles = false
         if owesScan { startScan() }
