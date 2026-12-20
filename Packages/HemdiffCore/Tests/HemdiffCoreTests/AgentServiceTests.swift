@@ -267,6 +267,23 @@ final class AgentServiceTests: XCTestCase {
       try HostCommand.run(["/usr/bin/git", "-C", f.project.path, "add", ".next/chunk"]).0, 0)
     XCTAssertThrowsError(try f.plan())
   }
+  func testInventoryGoesOnAfterAFileDisappearsDuringTheScan() throws {
+    let f = try Fixture()
+    defer { f.cleanup() }
+    // Names are visited in order, so `aaa` is checked before `project`.
+    let vanishing = f.root.appendingPathComponent("aaa")
+    try Data("temporary".utf8).write(to: vanishing)
+    var checks = 0
+    let result = try f.service.inventory(cancelled: {
+      checks += 1
+      // The first check is at the start of the root folder, before its names are read.
+      if checks == 2 { try? FileManager.default.removeItem(at: vanishing) }
+      return false
+    })
+    XCTAssertEqual(result.errors, [])
+    XCTAssertEqual(
+      result.candidates.map(\.artifact.path), [PathSafety.physicalSystemPath(f.output).path])
+  }
   func testStateModesAndLinksAreRefused() throws {
     let f = try Fixture()
     defer { f.cleanup() }

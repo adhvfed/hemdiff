@@ -78,6 +78,15 @@ final class DirectoryDescriptor {
     }
     return NodeStamp(s)
   }
+  /// Nil when the entry is gone. Something that runs in the folder can delete it at any time.
+  func statIfPresent(_ name: String) throws -> NodeStamp? {
+    var s = hmd_stat()
+    guard name.withCString({ hmd_stat_child(fd, $0, &s) }) == 0 else {
+      if errno == ENOENT { return nil }
+      throw AgentServiceError.refused("Cannot inspect entry: \(name)")
+    }
+    return NodeStamp(s)
+  }
   func names() throws -> [String] {
     var count = 0
     guard let pointer = hmd_names(fd, &count) else {

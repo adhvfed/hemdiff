@@ -163,7 +163,7 @@ public final class AgentArtifactService {
       for name in names
       where !pruned.contains(name) && !artifactFirstComponents.contains(name) {
         if cancelled() { throw CancellationError() }
-        let child = try directory.stat(name)
+        guard let child = try directory.statIfPresent(name) else { continue }
         if child.directory {
           do {
             let childDescriptor = try DirectoryDescriptor(parent: directory, name: name)
