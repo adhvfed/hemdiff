@@ -221,6 +221,12 @@ struct CleanupView: View {
 struct DiskHeader: View {
     @EnvironmentObject private var model: AppModel
     @ObservedObject var disk: DiskSpace
+    @Environment(\.controlActiveState) private var windowState
+
+    /// The number rolls and the bar moves for a change that can be seen, while Hemdiff is
+    /// the active app. Behind another app nobody watches, and on a disk that a build
+    /// writes to, the animation would play several times a minute.
+    private var animatesFreeSpace: Bool { disk.changedVisibly && windowState != .inactive }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
@@ -236,8 +242,8 @@ struct DiskHeader: View {
                     Text("\(ByteText.compact(volume.usedBytes)) used of \(ByteText.compact(volume.totalBytes))")
                         .font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
                 }
-                .animation(disk.changedVisibly ? .snappy : nil, value: volume.availableBytes)
-                DiskBar(volume: volume, segments: segments, animatesFreeSpace: disk.changedVisibly)
+                .animation(animatesFreeSpace ? .snappy : nil, value: volume.availableBytes)
+                DiskBar(volume: volume, segments: segments, animatesFreeSpace: animatesFreeSpace)
                 HStack(spacing: 12) {
                     Text(advice).font(.callout).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 8)
