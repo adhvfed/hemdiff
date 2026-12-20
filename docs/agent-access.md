@@ -126,10 +126,14 @@ they skip the queue and answer while a long scan or delete runs. Across
 processes, the core state lock lets one change run at a time. Reading the
 configuration needs no lock, so `status`, `disk_space`, `inventory` and
 `reclaimable_space` work while another process holds it. Input frames are
-limited to 1 MiB with a 16-frame queue and at most 16 outstanding requests;
-overflow closes the session. The official
-MCP Swift SDK handles negotiation, method routing and cancellation. Stdout carries
-protocol data only.
+limited to 1 MiB with a 16-frame queue and at most 16 outstanding requests.
+A frame that is valid JSON but not an object gets the JSON-RPC error `-32600`
+(Invalid Request), and the session goes on. When the server ends the session
+because of a fault, such as a frame over 1 MiB, an overflow or a stalled stdout,
+it writes one sentence with the reason to stderr and exits with status 1. When
+the client closes stdin, or on SIGINT or SIGTERM, it exits with 0 and writes
+nothing. The official MCP Swift SDK handles negotiation, method routing and
+cancellation. Stdout carries protocol data only.
 
 ## When the disk is full
 

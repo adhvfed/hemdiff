@@ -25,7 +25,13 @@ public enum Application {
       let worker = ServiceWorker(
         directory: command.stateDirectory ?? AgentArtifactService.defaultStateDirectory)
       if command.operation == .mcp {
-        try await MCPAdapter.run(worker: worker)
+        do {
+          try await MCPAdapter.run(worker: worker)
+        } catch let fault as MCPSessionFault {
+          // Stdout carries only protocol messages, so the reason goes to stderr as plain text.
+          FileHandle.standardError.write(Data((fault.localizedDescription + "\n").utf8))
+          return 1
+        }
         return 0
       }
       signal(SIGINT, SIG_IGN)

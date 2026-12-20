@@ -68,7 +68,13 @@ actor BoundedStdio: Transport {
   private var sending = false
   private var pendingSends = 0
   private var outstandingRequests: Set<ID> = []
+  /// Why the server ended the session itself, as a clause such as "stdout was closed". Nil
+  /// while the session runs and after a normal end.
+  private(set) var fault: String?
   static let maximumFrame = 1_048_576
+  /// The JSON-RPC reply to a message that is not a request object. It has no request id.
+  static let invalidRequest = Data(
+    #"{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"message":"Invalid Request"}}"#.utf8)
 
   init(
     input: Int32 = STDIN_FILENO, output: Int32 = STDOUT_FILENO,
@@ -96,9 +102,9 @@ actor BoundedStdio: Transport {
         guard let self else { return false }
         return BlockingAnswer.wait { await body(self) }
       }
-      func end(_ error: Swift.Error?) {
+      func end(_ reason: String?) {
         _ = run {
-          await $0.finish(error)
+          await $0.finish(reason)
           return false
         }
       }
@@ -111,16 +117,16 @@ actor BoundedStdio: Transport {
         ]
         if poll(&descriptors, 2, -1) < 0 {
           if errno == EINTR { continue }
-          return end(CommandError.invalid("stdin read failed"))
+          return end("reading stdin failed")
         }
         if descriptors[1].revents != 0 || stopped.cancelled { return }
         let count = read(input, &bytes, bytes.count)
         if count == 0 {
-          return end(frame.isEmpty ? nil : CommandError.invalid("Incomplete MCP frame at EOF"))
+          return end(frame.isEmpty ? nil : "stdin ended in the middle of a message")
         }
         if count < 0 {
           if errno == EINTR || errno == EAGAIN { continue }
-          return end(CommandError.invalid("stdin read failed"))
+          return end("reading stdin failed")
         }
         for byte in bytes.prefix(count) {
           if byte == 10 {
@@ -131,7 +137,7 @@ actor BoundedStdio: Transport {
             }
           } else {
             guard frame.count < Self.maximumFrame else {
-              return end(CommandError.invalid("MCP frame exceeds 1 MiB"))
+              return end("a message from the client was larger than 1 MiB")
             }
             frame.append(byte)
           }
@@ -148,13 +154,16 @@ actor BoundedStdio: Transport {
     // backlog from the transport into handler Tasks while stdout is stalled.
     if let json = try? JSONDecoder().decode(Value.self, from: frame) {
       guard case let .object(object) = json else {
-        await finish(CommandError.invalid("MCP requires one message object per frame"))
-        return false
+        do {
+          try await send(Self.invalidRequest)
+        } catch {
+          return !ended
+        }
+        return true
       }
       if object["method"] != nil, let requestID = Self.id(object["id"]) {
         guard outstandingRequests.count < 16, !outstandingRequests.contains(requestID) else {
-          await finish(
-            CommandError.invalid("Too many outstanding requests or duplicate request ID"))
+          await finish("the client had more than 16 requests open or sent a request id twice")
           return false
         }
         outstandingRequests.insert(requestID)
@@ -170,22 +179,25 @@ actor BoundedStdio: Transport {
     switch continuation.yield(frame) {
     case .enqueued: return true
     case .dropped:
-      await finish(CommandError.invalid("MCP input queue overflow"))
+      await finish("the client sent more than 16 messages that were not yet read")
       return false
     case .terminated:
       await finish(nil)
       return false
     @unknown default:
-      await finish(CommandError.invalid("MCP transport closed"))
+      await finish("the transport closed")
       return false
     }
   }
-  private func finish(_ error: Swift.Error?) async {
+  /// Ends the session. `reason` is nil for a normal end: the client closed stdin, or the
+  /// process received SIGTERM or SIGINT.
+  private func finish(_ reason: String?) async {
     guard !ended else { return }
     ended = true
+    fault = reason
     stopped.cancel()
     wake?.signal()
-    continuation.finish(throwing: error)
+    continuation.finish(throwing: reason.map { CommandError.invalid("The session ended because \($0).") })
     await onEnd()
   }
   func disconnect() async {
@@ -200,7 +212,7 @@ actor BoundedStdio: Transport {
     // Cancellation may finish an SDK handler before its outer reply task drains.
     // Bound replies independently of incoming request IDs.
     guard pendingSends < 16 else {
-      await finish(CommandError.invalid("MCP output queue overflow"))
+      await finish("more than 16 replies waited to be written")
       throw CommandError.invalid("MCP output queue overflow")
     }
     pendingSends += 1
@@ -233,12 +245,12 @@ actor BoundedStdio: Transport {
           try await Task.sleep(for: .milliseconds(10))
           continue
         }
-        await finish(CommandError.invalid("stdout closed or stalled"))
+        await finish("stdout was closed or took no output for 30 seconds")
         throw CommandError.invalid("stdout closed or stalled")
       }
     } catch {
       // A cancelled send must not leave half a JSON frame for the next response.
-      if offset > 0 { await finish(error) }
+      if offset > 0 { await finish("a reply ended after part of it was written") }
       throw error
     }
     if let object = try? JSONDecoder().decode([String: Value].self, from: data),

@@ -230,10 +230,24 @@ class Contract(unittest.TestCase):
             except BrokenPipeError: pass
             process.wait(timeout=10)
             self.assertFalse(self.state.exists())
+            self.assertNotEqual(process.returncode, 0)
+            self.assertEqual(process.stdout.read(), b'')
+            self.assertEqual(process.stderr.read().decode(), 'hemdiff mcp stopped because a message from the client was larger than 1 MiB.\n')
         finally:
             if process.poll() is None: process.kill(); process.wait()
             try: process.stdin.close()
             except BrokenPipeError: pass
             process.stdout.close(); process.stderr.close()
+
+    def test_frame_that_is_not_an_object_gets_an_error_and_the_session_goes_on(self):
+        client = Client(self.state)
+        try:
+            client.process.stdin.write(b'[1,2]\n'); client.process.stdin.flush()
+            reply = client.messages.get(timeout=10)
+            self.assertEqual(reply, {'jsonrpc': '2.0', 'id': None, 'error': {'code': -32600, 'message': 'Invalid Request'}})
+            status = client.tool('status')['result']
+            self.assertFalse(status.get('isError'), status)
+        finally: client.close()
+        self.assertEqual(client.process.returncode, 0)
 
 if __name__ == '__main__': unittest.main()

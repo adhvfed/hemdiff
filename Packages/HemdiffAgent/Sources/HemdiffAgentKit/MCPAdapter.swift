@@ -10,6 +10,12 @@ import MCP
   import Musl
 #endif
 
+/// The MCP server ended the session itself because of a fault.
+struct MCPSessionFault: Error, LocalizedError {
+  let reason: String
+  var errorDescription: String? { "hemdiff mcp stopped because \(reason)." }
+}
+
 public enum MCPAdapter {
   static func schema(_ properties: [String: Value] = [:], required: [String] = []) -> Value {
     .object([
@@ -249,6 +255,7 @@ public enum MCPAdapter {
     await transport.disconnect()
     await worker.shutdown()
     await server.stop()
+    if let reason = await transport.fault { throw MCPSessionFault(reason: reason) }
   }
 
   private static func response<T: Codable & Sendable>(_ value: T, failed: Bool = false) throws
