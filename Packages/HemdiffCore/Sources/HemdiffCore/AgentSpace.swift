@@ -218,7 +218,8 @@ extension AgentArtifactService {
     }
     let config = try state.locked { try state.configuration() }
     let age = max(request.olderThan, config.minimumAge ?? 0, quietInterval)
-    let inventory = try inventory(config: config, cancelled: cancelled)
+    let inventory = try inventory(
+      config: config, filter: ScanFilter(kinds: request.kinds, under: under), cancelled: cancelled)
     // Free space is measured on the disk of `under`, or else of the home folder.
     let measuredAt = request.under ?? FileManager.default.homeDirectoryForCurrentUser
     let freeBefore = try measureVolume(measuredAt).free
@@ -236,18 +237,10 @@ extension AgentArtifactService {
     if inventory.cancelled { return try report([], [], .cancelled) }
 
     let now = clock()
+    // The scan measured only permitted kinds that were asked for, inside `under`.
     let eligible = inventory.candidates.filter { candidate in
-      guard candidate.authorized, let written = candidate.artifact.modifiedAt,
-        now.timeIntervalSince(written) >= age
-      else { return false }
-      if let kinds = request.kinds, !kinds.contains(candidate.artifact.kind) { return false }
-      if let under {
-        let parts = URL(fileURLWithPath: candidate.artifact.path).pathComponents
-        guard parts.count >= under.count, Array(parts.prefix(under.count)) == under else {
-          return false
-        }
-      }
-      return true
+      guard candidate.authorized, let written = candidate.artifact.modifiedAt else { return false }
+      return now.timeIntervalSince(written) >= age
     }.sorted {
       ($0.artifact.modifiedAt!, $0.artifact.path) < ($1.artifact.modifiedAt!, $1.artifact.path)
     }

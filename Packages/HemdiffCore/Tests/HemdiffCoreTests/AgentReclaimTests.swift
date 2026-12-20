@@ -275,6 +275,34 @@ final class AgentReclaimTests: XCTestCase {
     XCTAssertTrue(FileManager.default.fileExists(atPath: similar.path))
   }
 
+  func testReclaimScanMeasuresOnlyPermittedKindsAskedForInsideTheFolder() throws {
+    let w = try Workspace()
+    defer { w.cleanup() }
+    let inside = try w.nextProject("group/web")
+    try w.rustProject("group/engine")
+    try w.nextProject("other/web")
+    try w.nextProject("other/deep/a/b/c/web")
+    try w.service.grant(rootID: w.rootID, kinds: [.nextBuild])
+    let config = try w.service.state.configuration()
+    let group = PathSafety.physicalSystemPath(w.root.appendingPathComponent("group")).pathComponents
+    let physical = PathSafety.physicalSystemPath(inside).path
+
+    let full = try w.service.inventory(config: config, cancelled: { false })
+    XCTAssertEqual(full.candidates.count, 4)
+    // The Rust folder is of a kind the owner did not permit.
+    let permitted = try w.service.inventory(
+      config: config, filter: ScanFilter(kinds: nil, under: group), cancelled: { false })
+    XCTAssertEqual(permitted.candidates.map(\.artifact.path), [physical])
+    // `other` can hold nothing inside `group`, so the scan does not walk it.
+    XCTAssertLessThan(permitted.directoriesVisited, full.directoriesVisited - 5)
+
+    try w.service.grant(rootID: w.rootID, kinds: [.rustTarget])
+    let config2 = try w.service.state.configuration()
+    let asked = try w.service.inventory(
+      config: config2, filter: ScanFilter(kinds: [.nextBuild], under: group), cancelled: { false })
+    XCTAssertEqual(asked.candidates.map(\.artifact.path), [physical])
+  }
+
   func testReclaimStopsWhenTheDiskHasEnoughFreeSpace() throws {
     let w = try Workspace()
     defer { w.cleanup() }

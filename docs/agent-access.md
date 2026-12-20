@@ -165,8 +165,9 @@ the 30-second quiet interval. The report gives it as `olderThan`. The last write
 of a folder is the newest change time or modification time of any entry inside
 it, at any depth. The inventory shows the same date as `modifiedAt`.
 
-`reclaim` scans once, keeps the permitted folders that match `kinds` and
-`under`, and sorts them oldest first. `under` matches whole path parts, so
+`reclaim` scans once and sorts the folders oldest first. The scan measures only
+folders of a permitted kind that match `kinds`, inside `under`, and walks no
+folder that cannot hold one. `under` matches whole path parts, so
 `/work/app` does not include `/work/app-old`. Each folder then goes through its
 own plan and every check of `prepare_cleanup` and `execute_cleanup`: root and
 grant, layout, Git-tracked files, open files, the write check across the whole

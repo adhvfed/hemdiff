@@ -1,5 +1,14 @@
 import Foundation
 
+/// Limits a scan to the build output that `reclaim` may delete: of a kind the owner
+/// permitted in its root, of one of `kinds`, and inside `under`.
+struct ScanFilter {
+  /// Nil means every permitted kind.
+  var kinds: Set<ArtifactKind>?
+  /// Path components of a folder, starting with "/". Nil means every folder.
+  var under: [String]?
+}
+
 /// Host-local artifact service. Root and permission administration belong to the local CLI,
 /// never to an agent-controlled tool. All execution is serialized and journaled.
 public final class AgentArtifactService {
@@ -115,13 +124,30 @@ public final class AgentArtifactService {
     let config = try state.locked { try state.configuration() }
     return try inventory(config: config, cancelled: cancelled)
   }
-  func inventory(config: AgentConfiguration, cancelled: () -> Bool) throws
+  func inventory(config: AgentConfiguration, filter: ScanFilter? = nil, cancelled: () -> Bool) throws
     -> ArtifactInventory
   {
     var candidates: [ArtifactCandidate] = []
     var errors: [String] = []
     var visited = 0
     let pruned = Self.prunedDirectories
+    func wanted(_ kind: ArtifactKind, in root: AgentRoot) -> Bool {
+      guard let filter else { return true }
+      return root.grantedKinds.contains(kind) && filter.kinds?.contains(kind) != false
+    }
+    /// True when the folder is inside `under`.
+    func inside(_ url: URL) -> Bool {
+      guard let under = filter?.under else { return true }
+      let parts = url.pathComponents
+      return parts.count >= under.count && parts.prefix(under.count).elementsEqual(under)
+    }
+    /// True when the folder is inside `under`, or holds it.
+    func overlaps(_ url: URL) -> Bool {
+      guard let under = filter?.under else { return true }
+      let parts = url.pathComponents
+      let shared = min(parts.count, under.count)
+      return parts.prefix(shared).elementsEqual(under.prefix(shared))
+    }
     func visit(_ directory: DirectoryDescriptor, url: URL, root: AgentRoot, mountID: UInt64, depth: Int) throws {
       if cancelled() { throw CancellationError() }
       guard depth <= ArtifactFilesystem.maximumDepth else {
@@ -142,6 +168,11 @@ public final class AgentArtifactService {
       {
         let output = url.appendingPathComponent(kind.folderName, isDirectory: true)
         guard PathSafety.isDirectory(output) else { continue }
+        guard wanted(kind, in: root), inside(output) else {
+          // Build output that this scan does not want is neither measured nor walked.
+          artifactFirstComponents.insert(String(kind.folderName.split(separator: "/")[0]))
+          continue
+        }
         do {
           let identity = try ArtifactFileIdentity.capture(at: output)
           let artifact = Artifact(
@@ -166,7 +197,7 @@ public final class AgentArtifactService {
       {
         if cancelled() { throw CancellationError() }
         guard let child = try directory.statIfPresent(name) else { continue }
-        if child.directory {
+        if child.directory, overlaps(url.appendingPathComponent(name, isDirectory: true)) {
           do {
             let childDescriptor = try DirectoryDescriptor(parent: directory, name: name)
             try visit(
@@ -180,7 +211,7 @@ public final class AgentArtifactService {
       }
     }
     var wasCancelled = false
-    for root in config.roots {
+    for root in config.roots where overlaps(URL(fileURLWithPath: root.path, isDirectory: true)) {
       do {
         guard try ArtifactFileIdentity.capture(at: URL(fileURLWithPath: root.path)) == root.identity
         else {
