@@ -183,6 +183,26 @@ final class FreeSpaceNowTests: XCTestCase {
         XCTAssertFalse(FileManager.default.fileExists(atPath: unused.path))
     }
 
+    func testGitIsAskedAgainWhenTheIndexChangedOrThePauseHasPassed() throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let git = Process()
+        git.executableURL = URL(fileURLWithPath: "/usr/bin/git")
+        git.arguments = ["-C", fixture.url.path, "init", "-q"]
+        try git.run()
+        git.waitUntilExit()
+        XCTAssertEqual(git.terminationStatus, 0)
+        let before = try XCTUnwrap(GitIndexStamp.current(forFolderAt: fixture.url))
+        try Data("index".utf8).write(to: fixture.url.appendingPathComponent(".git/index"))
+        let after = try XCTUnwrap(GitIndexStamp.current(forFolderAt: fixture.url))
+        let asked = Date()
+        let question = GitQuestion(index: before, askedAt: asked)
+
+        XCTAssertTrue(question.stillStands(for: before, at: asked.addingTimeInterval(60)))
+        XCTAssertFalse(question.stillStands(for: after, at: asked.addingTimeInterval(60)))
+        XCTAssertFalse(question.stillStands(for: before, at: asked.addingTimeInterval(GitQuestion.pause + 1)))
+    }
+
     func testTheChosenAgeDecidesWhatIsDeletedAlsoOnADiskThatIsAlmostFull() async throws {
         let fixture = try ModelFixture()
         defer { fixture.remove() }

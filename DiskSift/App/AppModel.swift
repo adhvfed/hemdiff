@@ -85,6 +85,8 @@ final class AppModel: ObservableObject {
     /// For build folders in a repository: the saved answer from Git that no file in the
     /// folder is tracked. Free Space Now deletes such a folder without starting Git.
     private var untrackedProofs: [Artifact.ID: GitIndexStamp] = [:]
+    /// For each build folder Git was asked about: the index it was asked for, and when.
+    private var gitQuestions: [Artifact.ID: GitQuestion] = [:]
     private var isAskingGit = false
     private var cleanupWorker: Task<ReclaimResult, Never>?
     private var scanGeneration = UUID()
@@ -505,18 +507,36 @@ final class AppModel: ObservableObject {
 
     /// Asks Git ahead of time about the folders Free Space Now would delete, so the click
     /// itself starts no Git process. Folders whose saved answer still holds are skipped.
-    func askGitAboutUnusedFolders() async {
+    ///
+    /// Git is asked once for each state of a repository's index. An answer that gives no
+    /// proof, because a file in the folder is tracked or because Git failed, is not asked
+    /// for again until the index changes or `GitQuestion.pause` has passed. Without that
+    /// rule such a folder would start one Git process on every round.
+    func askGitAboutUnusedFolders(now: Date = Date()) async {
         guard !isAskingGit, !isCleanupBlocked else { return }
         isAskingGit = true
         defer { isAskingGit = false }
         let service = cleanup
         let known = untrackedProofs
+        let asked = gitQuestions
         let folders = immediateCleanup.folders
-        let fresh = await Task.detached(priority: .utility) {
-            service.untrackedProofs(for: folders.filter { !service.startsWithoutGit($0, untracked: known) })
+        let (fresh, questions) = await Task.detached(priority: .utility) {
+            var questions: [Artifact.ID: GitQuestion] = [:]
+            let unanswered = folders.filter { folder in
+                guard !service.startsWithoutGit(folder, untracked: known) else { return false }
+                let question = GitQuestion(index: GitIndexStamp.current(forFolderAt: folder.projectURL), askedAt: now)
+                if let earlier = asked[folder.id], earlier.stillStands(for: question.index, at: now) {
+                    questions[folder.id] = earlier
+                    return false
+                }
+                questions[folder.id] = question
+                return true
+            }
+            return (service.untrackedProofs(for: unanswered), questions)
         }.value
         let listed = Set(folders.map(\.id))
         untrackedProofs = known.filter { listed.contains($0.key) }.merging(fresh) { _, new in new }
+        gitQuestions = questions
     }
 
     nonisolated static func openAppIdentifiers() -> Set<String> {
@@ -1000,6 +1020,22 @@ final class AppModel: ObservableObject {
                 snapshot.categories = catByID.values.sorted { $0.allocatedBytes > $1.allocatedBytes }
             }
         }
+    }
+}
+
+/// One question to Git about a build folder: the state of the index it was asked for.
+/// `index` is nil when the repository could not be read.
+struct GitQuestion: Equatable, Sendable {
+    /// The pause before Git is asked again about a folder whose index did not change.
+    static let pause: TimeInterval = 10 * 60
+
+    let index: GitIndexStamp?
+    let askedAt: Date
+
+    /// True while Git would give the same answer again: the index is still `index`, and
+    /// the question is younger than `pause`.
+    func stillStands(for index: GitIndexStamp?, at now: Date) -> Bool {
+        self.index == index && now.timeIntervalSince(askedAt) < Self.pause
     }
 }
 
