@@ -159,6 +159,8 @@ public struct HostArtifactActivityChecker: ArtifactActivityChecking {
         result = try HostCommand.run(
           ["/usr/sbin/lsof", "-nP", "-Fpcfn", "-u", String(hmd_uid())], limit: 16_777_216,
           cancelled: cancelled)
+      } catch is CancellationError {
+        throw CancellationError()
       } catch { return .init(state: .unknown, detail: "Open-file inspection is unavailable") }
       guard result.0 == 0 else {
         return .init(state: .unknown, detail: "Open-file inspection did not complete")

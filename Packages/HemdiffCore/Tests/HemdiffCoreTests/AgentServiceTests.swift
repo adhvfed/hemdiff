@@ -378,6 +378,22 @@ final class AgentServiceTests: XCTestCase {
       XCTAssertEqual(assessment.state, .busy, assessment.detail)
     #endif
   }
+  #if os(macOS)
+    func testACancelDuringTheOpenFilesCheckIsACancel() throws {
+      let f = try Fixture()
+      defer { f.cleanup() }
+      // The first check comes before `lsof` starts. Every later check is a cancel.
+      var checks = 0
+      XCTAssertThrowsError(
+        try HostArtifactActivityChecker().assess(
+          project: f.project, artifact: f.output,
+          cancelled: {
+            checks += 1
+            return checks > 1
+          })
+      ) { error in XCTAssertTrue(error is CancellationError, "\(error)") }
+    }
+  #endif
   func testInternalAndExternalHardlinksRemainSafe() throws {
     let f = try Fixture()
     defer { f.cleanup() }
