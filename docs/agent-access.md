@@ -135,6 +135,12 @@ the client closes stdin, or on SIGINT or SIGTERM, it exits with 0 and writes
 nothing. The official MCP Swift SDK handles negotiation, method routing and
 cancellation. Stdout carries protocol data only.
 
+A result is at most 4 MiB of JSON. The reports of `reclaim_space` and
+`execute_cleanup` arrive after the delete, so a report that is too large is
+shortened instead of refused. Every total stays exact, the lists are cut to what
+fits, and `omittedEntries` gives the number of entries left out of each list.
+Every other result over the limit is an error.
+
 ## When the disk is full
 
 This is for a coding agent whose build failed with "No space left on device",

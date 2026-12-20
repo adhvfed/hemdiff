@@ -181,7 +181,9 @@ public enum MCPAdapter {
           let receipt = try await worker.run { service, cancelled in
             try service.execute(planID: plan, expectedHostID: host, cancelled: cancelled)
           }
-          result = try response(receipt, failed: receipt.outcome != .completed)
+          result = try response(
+            receipt, failed: receipt.outcome != .completed,
+            shortening: ["plannedArtifactIDs", "removedArtifactIDs", "failures"])
         case "cleanup_receipt":
           let plan = try args.string("plan_id")
           result = try await response(
@@ -208,7 +210,8 @@ public enum MCPAdapter {
           let report = try await worker.run { service, cancelled in
             try service.reclaim(request, cancelled: cancelled)
           }
-          result = try response(report, failed: report.stopReason == .cancelled)
+          result = try response(
+            report, failed: report.stopReason == .cancelled, shortening: ["removed", "skipped"])
         default: throw MCPError.invalidParams("Unknown tool")
         }
         if let token = params._meta?.progressToken {
@@ -258,13 +261,26 @@ public enum MCPAdapter {
     if let reason = await transport.fault { throw MCPSessionFault(reason: reason) }
   }
 
-  private static func response<T: Codable & Sendable>(_ value: T, failed: Bool = false) throws
-    -> CallTool.Result
-  {
-    let data = try JSONOutput.data(value)
-    // Results carry both readable text and structured JSON. Refuse while still in
-    // the handler so the client receives a small tool error instead of no response.
-    guard data.count <= 4 * 1024 * 1024 else {
+  /// The largest result, in bytes of JSON. Results carry it twice: as text and as structured
+  /// JSON.
+  static let resultLimit = 4 * 1024 * 1024
+
+  /// `lists` are the keys of lists that may be cut when the whole result is too large. Only
+  /// the reports of a finished delete pass them: the delete has happened, so the agent must
+  /// get a result. Every other result over the limit is an error.
+  static func response<T: Codable & Sendable>(
+    _ value: T, failed: Bool = false, shortening lists: [String] = []
+  ) throws -> CallTool.Result {
+    var data = try JSONOutput.data(value)
+    if data.count > resultLimit, !lists.isEmpty,
+      case let .object(object) = try JSONDecoder().decode(Value.self, from: data),
+      let shortened = try shortened(object, lists: lists)
+    {
+      data = shortened
+    }
+    // Refuse while still in the handler, so the client receives a small tool error instead
+    // of no response.
+    guard data.count <= resultLimit else {
       throw CommandError.invalid(
         "Result exceeds the MCP response limit; request a smaller inventory page or selection, or use the CLI"
       )
@@ -273,6 +289,52 @@ public enum MCPAdapter {
     return .init(
       content: [.text(String(decoding: data, as: UTF8.self))],
       structuredContent: Optional.some(structured), isError: failed)
+  }
+
+  /// The JSON of `object` with each of `lists` cut to the same number of entries, the most
+  /// that fits in `resultLimit`. `omittedEntries` gives the number of entries cut from each
+  /// list. Every other field stays as it is. Nil when even empty lists do not fit.
+  static func shortened(_ object: [String: Value], lists: [String]) throws -> Data? {
+    func cut(keeping count: Int) throws -> Data {
+      var copy = object
+      var omitted: [String: Value] = [:]
+      for key in lists {
+        switch object[key] {
+        case let .array(entries)?:
+          copy[key] = .array(Array(entries.prefix(count)))
+          omitted[key] = .int(entries.count - min(count, entries.count))
+        case let .object(entries)?:
+          let kept = entries.keys.sorted().prefix(count)
+          copy[key] = .object(Dictionary(uniqueKeysWithValues: kept.map { ($0, entries[$0]!) }))
+          omitted[key] = .int(entries.count - kept.count)
+        default: break
+        }
+      }
+      copy["omittedEntries"] = .object(omitted)
+      return try JSONOutput.data(Value.object(copy))
+    }
+    var fits = try cut(keeping: 0)
+    guard fits.count <= resultLimit else { return nil }
+    var low = 0
+    var high = lists.map { key -> Int in
+      switch object[key] {
+      case let .array(entries)?: return entries.count
+      case let .object(entries)?: return entries.count
+      default: return 0
+      }
+    }.max() ?? 0
+    // `low` entries per list fit, and `high + 1` do not.
+    while low < high {
+      let middle = (low + high + 1) / 2
+      let data = try cut(keeping: middle)
+      if data.count <= resultLimit {
+        low = middle
+        fits = data
+      } else {
+        high = middle - 1
+      }
+    }
+    return fits
   }
 }
 
