@@ -48,8 +48,11 @@ struct ArtifactScanner: Sendable {
         }
     }
 
+    /// `priority` is the priority of every thread the scan uses. A scan that nobody waits
+    /// for passes `.utility`, so it does not take the processor from a build.
     func scan(
         configuration: ScanConfiguration,
+        priority: TaskPriority = .userInitiated,
         progress: @escaping @Sendable (ScanProgress) -> Void = { _ in },
         onArtifactsUpdated: (@Sendable ([Artifact], [ScannedCategory]) -> Void)? = nil
     ) async throws -> DiskSnapshot {
@@ -59,7 +62,7 @@ struct ArtifactScanner: Sendable {
         let indexDirectory = self.indexDirectory
         let folderOpenCheck = self.folderOpenCheck
 
-        let work = Task.detached(priority: .userInitiated) {
+        let work = Task.detached(priority: priority) {
             try Self.performScan(
                 locator: locator,
                 indexDirectory: indexDirectory,
@@ -104,7 +107,7 @@ struct ArtifactScanner: Sendable {
         if let publish = onArtifactsUpdated {
             onEarlyMarkers = { @Sendable earlyMarkers in
                 earlyGroup.enter()
-                DispatchQueue.global(qos: .userInitiated).async {
+                DispatchQueue.globalAtCallerPriority.async {
                     defer { earlyGroup.leave() }
                     guard !isCancelled() else { return }
                     if let partial = try? Self.measureMarkers(
@@ -560,6 +563,15 @@ struct ArtifactScanner: Sendable {
         let first = relative.first ?? root.lastPathComponent
         let categoryURL = root.appendingPathComponent(first)
         return (categoryURL.path, first, categoryURL.path)
+    }
+}
+
+extension DispatchQueue {
+    /// A global queue at the priority of the calling thread. Work that a scan hands to
+    /// another thread then runs at the priority of the scan: fast for a scan that a
+    /// person waits for, and out of the way of a build for a scan in the background.
+    static var globalAtCallerPriority: DispatchQueue {
+        .global(qos: DispatchQoS.QoSClass(rawValue: qos_class_self()) ?? .default)
     }
 }
 

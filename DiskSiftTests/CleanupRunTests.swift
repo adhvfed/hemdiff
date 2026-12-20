@@ -170,11 +170,11 @@ final class CleanupRunTests: XCTestCase {
         }
 
         let recent = try model(listAge: 60 * 60)
-        recent.scanIfOutdated(olderThan: AppModel.backgroundScanInterval)
+        recent.scanInBackgroundIfOutdated()
         XCTAssertFalse(recent.isScanning, "An hour old list is good enough while nobody looks at it")
 
         let old = try model(listAge: AppModel.backgroundScanInterval + 60)
-        old.scanIfOutdated(olderThan: AppModel.backgroundScanInterval)
+        old.scanInBackgroundIfOutdated()
         XCTAssertTrue(old.isScanning)
         try await waitUntilIdle(old)
     }

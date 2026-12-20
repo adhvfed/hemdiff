@@ -91,8 +91,10 @@ final class AppModel: ObservableObject {
     private var cleanupWorker: Task<ReclaimResult, Never>?
     private var scanGeneration = UUID()
     private var maintainedContentIndex: String?
-    /// A cleanup stopped a running scan. A new scan starts when the cleanup is done.
-    private var owesScan = false
+    /// A cleanup stopped a running scan. A new scan starts when the cleanup is done,
+    /// at the priority of the scan that was stopped.
+    private var owedScan: TaskPriority?
+    private var scanPriority = TaskPriority.userInitiated
     private var worktreesInspectedAt = Date.distantPast
 
     /// The age at which the window says the results are old.
@@ -167,7 +169,7 @@ final class AppModel: ObservableObject {
                 guard !Task.isCancelled else { break }
                 // A scan reads the whole home folder. On battery saving it can wait.
                 guard !ProcessInfo.processInfo.isLowPowerModeEnabled else { continue }
-                self?.scanIfOutdated(olderThan: Self.backgroundScanInterval)
+                self?.scanInBackgroundIfOutdated()
             }
         }
 
@@ -244,19 +246,30 @@ final class AppModel: ObservableObject {
         }
     }
 
-    /// Called when the window opens or the app comes to the front, and every half hour with
-    /// a larger `maxAge`. The saved list stays on screen and usable while the new scan runs,
-    /// so nobody waits for it.
-    func scanIfOutdated(now: Date = Date(), olderThan maxAge: TimeInterval = AppModel.automaticScanInterval) {
+    /// Called when the window or the menu bar panel opens, and when the app comes to the
+    /// front. The saved list stays on screen and usable while the new scan runs. Nobody
+    /// waits for it, so it runs at a low priority and leaves the processor to a build.
+    func scanIfOutdated(now: Date = Date()) {
         guard scansAutomatically, !isShowingSetup else { return }
-        guard !coversCurrentRoots || !snapshot.isFresh(at: now, maxAge: maxAge) else {
+        guard !coversCurrentRoots || !snapshot.isFresh(at: now, maxAge: Self.automaticScanInterval) else {
             // The saved list has no worktrees in it. They are checked again on their own.
             if now.timeIntervalSince(worktreesInspectedAt) > Self.automaticScanInterval {
-                Task { await refreshWorktrees() }
+                Task(priority: .utility) { await refreshWorktrees() }
             }
             return
         }
-        startScan()
+        startScan(priority: .utility)
+    }
+
+    /// Called every half hour while Hemdiff runs. It scans when the list is six hours old.
+    ///
+    /// The worktrees are not checked from here. A check reads every file of every worktree
+    /// and runs Git in each, and nobody sees the answer before the window or the panel
+    /// opens. Opening one of them checks the worktrees again.
+    func scanInBackgroundIfOutdated(now: Date = Date()) {
+        guard scansAutomatically, !isShowingSetup else { return }
+        guard !coversCurrentRoots || !snapshot.isFresh(at: now, maxAge: Self.backgroundScanInterval) else { return }
+        startScan(priority: .utility)
     }
 
     func refreshVolume() {
@@ -267,11 +280,14 @@ final class AppModel: ObservableObject {
         }
     }
 
-    func startScan() {
+    /// Starts a scan. A scan that a person asked for runs at the priority of the click.
+    /// A scan that Hemdiff starts on its own passes `.utility`.
+    func startScan(priority: TaskPriority = .userInitiated) {
         guard !isScanning, !isCleanupBlocked, !isReviewingDeletion, !isShowingSetup else { return }
         scanGeneration = UUID()
         isScanning = true
-        owesScan = false
+        owedScan = nil
+        scanPriority = priority
         scanProgress = ScanProgress(
             currentPath: "Finding projects…",
             entriesVisited: 0,
@@ -287,7 +303,9 @@ final class AppModel: ObservableObject {
         let scanner = scanner
         let store = snapshotStore
         let progressRelay = ScanProgressRelay(model: self, generation: scanGeneration)
-        scanTask = Task { [weak self] in
+        // A task that waits for a slower task lends it its own priority. This task waits
+        // for the scan, so it runs at the priority of the scan.
+        scanTask = Task(priority: priority) { [weak self] in
             defer {
                 self?.isScanning = false
                 self?.scanProgress = nil
@@ -295,6 +313,7 @@ final class AppModel: ObservableObject {
             do {
                 let completed = try await scanner.scan(
                     configuration: configuration,
+                    priority: priority,
                     progress: { progress in
                         progressRelay.send(progress)
                     },
@@ -318,7 +337,7 @@ final class AppModel: ObservableObject {
                     // and cleaning up from it is what makes the next save possible.
                     self.noticeMessage = "The scan finished, but its result could not be saved to disk."
                 }
-                Task { await self.refreshWorktrees() }
+                Task(priority: priority) { await self.refreshWorktrees() }
             } catch is CancellationError {
                 // Keep the previous result.
             } catch {
@@ -605,7 +624,7 @@ final class AppModel: ObservableObject {
         isStopRequested = false
         cleanupStop = stop
         if isScanning {
-            owesScan = true
+            owedScan = scanPriority
             cancelScan()
         }
 
@@ -683,7 +702,7 @@ final class AppModel: ObservableObject {
         current.freeBytesAfter = volume?.availableBytes
         current.phase = .finished
         run = current
-        if owesScan { startScan() } else { scanIfOutdated() }
+        if let owedScan { startScan(priority: owedScan) } else { scanIfOutdated() }
     }
 
     /// Runs the delete off the main thread and copies its progress into `run` twenty times a second.
@@ -776,7 +795,7 @@ final class AppModel: ObservableObject {
     /// never runs beside them.
     private func pauseInventoryWork() async {
         if isScanning {
-            owesScan = true
+            owedScan = scanPriority
             cancelScan()
         }
         await scanTask?.value
@@ -806,6 +825,9 @@ final class AppModel: ObservableObject {
             .map { homeDirectory.appendingPathComponent($0, isDirectory: true) }
     }
 
+    /// Measures every worktree and asks Git which ones are safe to remove. The work runs at
+    /// the priority of the task that calls this. Call it from a `.utility` task when nobody
+    /// asked for it.
     func refreshWorktrees() async {
         guard !isInspectingWorktrees, !isDeleting else { return }
         isInspectingWorktrees = true
@@ -848,7 +870,7 @@ final class AppModel: ObservableObject {
         if trashSnapshot.measuredAt != .distantPast { trashSnapshot = await fileOperations.measureTrash() }
         refreshVolume()
         isManagingFiles = false
-        if owesScan { startScan() }
+        if let owedScan { startScan(priority: owedScan) }
         return Set(result.succeeded.map(\.path))
     }
 

@@ -24,7 +24,7 @@ enum ScanProcess {
         let buffer = OutputBuffer()
         let reader = DispatchGroup()
         reader.enter()
-        DispatchQueue.global(qos: .userInitiated).async {
+        DispatchQueue.globalAtCallerPriority.async {
             defer { reader.leave() }
             while true {
                 let chunk = pipe.fileHandleForReading.availableData
