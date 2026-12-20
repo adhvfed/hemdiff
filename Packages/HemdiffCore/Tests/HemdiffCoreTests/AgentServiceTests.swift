@@ -497,6 +497,47 @@ final class AgentServiceTests: XCTestCase {
     XCTAssertEqual(try f.service.receipt(planID: plan.id).outcome, .completed)
     XCTAssertEqual(try f.execute(plan).outcome, .completed)
   }
+  func testReceiptsOlderThanThirtyDaysAreRemovedOncePerService() throws {
+    let f = try Fixture()
+    defer { f.cleanup() }
+    try f.service.grant(rootID: f.rootID, kinds: [.nextBuild])
+    let ids = try f.service.inventory().candidates.map(\.id)
+    func service() throws -> AgentArtifactService {
+      try AgentArtifactService(
+        stateDirectory: f.state, activityChecker: TestActivity(state: .noDetectedActivity),
+        quietInterval: 0)
+    }
+    let pending = try service().prepare(candidateIDs: ids)
+    let state = try AgentState(url: f.state)
+    func receipt(_ id: String, daysAgo: Double) throws -> URL {
+      try state.write(
+        CleanupReceipt(
+          planID: id, hostID: pending.hostID, finishedAt: Date(), outcome: .completed,
+          plannedArtifactIDs: [], removedArtifactIDs: [], estimatedRemovedBytes: 0, failures: [:],
+          accountingComplete: true), to: id + ".receipt.json")
+      let url = f.state.appendingPathComponent(id + ".receipt.json")
+      try FileManager.default.setAttributes(
+        [.modificationDate: Date().addingTimeInterval(-daysAgo * 86_400)], ofItemAtPath: url.path)
+      return url
+    }
+    let withPlan = try receipt(pending.id, daysAgo: 40)
+    let old = try receipt(UUID().uuidString, daysAgo: 31)
+    let recent = try receipt(UUID().uuidString, daysAgo: 29)
+
+    _ = try f.service.prepare(candidateIDs: ids)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: old.path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: withPlan.path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: recent.path))
+
+    let later = try receipt(UUID().uuidString, daysAgo: 31)
+    _ = try f.service.prepare(candidateIDs: ids)
+    XCTAssertTrue(FileManager.default.fileExists(atPath: later.path), "One service object looks once")
+
+    _ = try service().prepare(candidateIDs: ids)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: later.path))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: withPlan.path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: recent.path))
+  }
   func testExpiredManifestIsRemovedWhenPreparingAgain() throws {
     let f = try Fixture(lifetime: 0.001)
     defer { f.cleanup() }

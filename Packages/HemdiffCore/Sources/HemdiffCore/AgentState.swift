@@ -128,8 +128,27 @@ final class AgentState {
       }
     }
   }
+  /// A receipt older than this is removed. Each file in the state folder makes every listing
+  /// of it slower.
+  static let receiptLifetime: TimeInterval = 30 * 86_400
+  /// True once this object looked for old receipts. One look per object is enough.
+  private var receiptsSwept = false
+  /// The caller holds the state lock.
   func expirePlans(now: Date) throws {
-    for name in try directory.names() where name.hasSuffix(".plan.plist") {
+    let names = try directory.names()
+    if !receiptsSwept {
+      receiptsSwept = true
+      let oldest = now.addingTimeInterval(-Self.receiptLifetime).timeIntervalSince1970
+      for name in names where name.hasSuffix(".receipt.json") {
+        let id = String(name.dropLast(".receipt.json".count))
+        guard UUID(uuidString: id) != nil, !exists(id + ".plan.plist"),
+          let node = try? directory.statIfPresent(name), node.regular,
+          Double(node.mtimeSeconds) < oldest
+        else { continue }
+        _ = name.withCString { hmd_unlink(directory.fd, $0, 0) }
+      }
+    }
+    for name in names where name.hasSuffix(".plan.plist") {
       let id = String(name.dropLast(".plan.plist".count))
       guard UUID(uuidString: id) != nil else { continue }
       if exists(id + ".receipt.json") {

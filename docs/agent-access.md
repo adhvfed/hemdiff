@@ -242,6 +242,8 @@ transactional, or prevent a hostile process with the same user privileges from
 changing files. Keep active builds out of cleanup scope. Estimates describe removed
 allocation, not guaranteed new free space: shared blocks, hardlinks and open files
 can change the result. Partial receipts explicitly identify incomplete accounting.
+Hemdiff deletes a receipt 30 days after it was written, unless its plan file is
+still there.
 
 On macOS, the Git check matches the whole path of the build output without
 regard to letter case, from the top of the repository. On a case-insensitive
