@@ -103,6 +103,12 @@ struct ArtifactFilesystem {
   /// pathological tree is reported instead of overflowing the stack mid-deletion.
   static let maximumDepth = 256
 
+  /// True for `.git`, `.hg` and `.svn` in any letter case, like `is_vcs_name` of the C remover.
+  /// On a case-insensitive volume a folder named `.GIT` is a repository too.
+  static func isVersionControlName(_ name: String) -> Bool {
+    [".git", ".hg", ".svn"].contains(name.lowercased())
+  }
+
   static func canonical(_ url: URL) throws -> URL {
     guard !PathSafety.hasSymbolicLink(in: url) else {
       throw AgentServiceError.refused("Symbolic links are not allowed")
@@ -141,7 +147,7 @@ struct ArtifactFilesystem {
       }
       nodes[relative] = stamp
       for name in try dir.names() {
-        guard ![".git", ".hg", ".svn"].contains(name) else {
+        guard !isVersionControlName(name) else {
           throw AgentServiceError.refused("Nested version-control data cannot be cleaned")
         }
         if cancelled() { throw CancellationError() }
@@ -238,7 +244,7 @@ struct ArtifactFilesystem {
       guard stamp.directory || stamp.regular || stamp.symbolicLink, stamp.mountID == rootStat.mountID
       else { throw AgentServiceError.refused("Mounts and special files cannot be cleaned") }
       for name in try dir.names() {
-        guard ![".git", ".hg", ".svn"].contains(name) else {
+        guard !isVersionControlName(name) else {
           throw AgentServiceError.refused("Nested version-control data cannot be cleaned")
         }
         if cancelled() { throw CancellationError() }

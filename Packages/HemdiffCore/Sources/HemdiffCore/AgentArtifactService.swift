@@ -161,7 +161,9 @@ public final class AgentArtifactService {
         }
       }
       for name in names
-      where !pruned.contains(name) && !artifactFirstComponents.contains(name) {
+      where !pruned.contains(name) && !ArtifactFilesystem.isVersionControlName(name)
+        && !artifactFirstComponents.contains(name)
+      {
         if cancelled() { throw CancellationError() }
         guard let child = try directory.statIfPresent(name) else { continue }
         if child.directory {
@@ -407,6 +409,7 @@ public final class AgentArtifactService {
     while cursor.path != root.path {
       if cancelled() { throw CancellationError() }
       guard !Self.prunedDirectories.contains(cursor.lastPathComponent),
+        !ArtifactFilesystem.isVersionControlName(cursor.lastPathComponent),
         try DirectoryDescriptor(path: cursor.path).stat().mountID == mount
       else {
         throw AgentServiceError.refused(

@@ -259,6 +259,23 @@ final class AgentServiceTests: XCTestCase {
       XCTAssertFalse(result.errors.isEmpty)
     }
   }
+  func testNestedVersionControlInOtherLetterCaseRefused() throws {
+    for name in [".GIT", ".Hg", ".SVN"] {
+      let f = try Fixture()
+      defer { f.cleanup() }
+      let nested = f.output.appendingPathComponent("vendor/" + name)
+      try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: true)
+      try Data("ref: refs/heads/main".utf8).write(to: nested.appendingPathComponent("HEAD"))
+      XCTAssertTrue(try f.service.inventory().candidates.isEmpty, name)
+      try f.service.grant(rootID: f.rootID, kinds: [.nextBuild])
+      let id = "nextBuild:" + f.output.standardizedFileURL.path
+      XCTAssertThrowsError(try f.service.prepare(candidateIDs: [id]), name) { error in
+        XCTAssertEqual(
+          error.localizedDescription, "Nested version-control data cannot be cleaned", name)
+      }
+      XCTAssertTrue(FileManager.default.fileExists(atPath: nested.appendingPathComponent("HEAD").path))
+    }
+  }
   func testGitTrackedOutputRefused() throws {
     let f = try Fixture()
     defer { f.cleanup() }

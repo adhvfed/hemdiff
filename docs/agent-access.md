@@ -228,7 +228,8 @@ and cleanup run on macOS and Linux; the GUI, Trash, Spotlight and full file inde
 remain macOS-specific. A static Linux build does not require Swift on the target.
 Root configuration and grants are machine-local, restricted to the current user.
 
-Cleanup refuses changed plans, tracked output, nested version-control metadata,
+Cleanup refuses changed plans, tracked output, nested version-control metadata
+(`.git`, `.hg` and `.svn` in any letter case),
 unsafe ancestors, mounts and unsupported special entries. Reviewed descendant
 symlinks are unlinked as entries; their targets are never traversed. Root identities,
 marker evidence, recursive metadata, current grants and activity are rechecked.
