@@ -317,6 +317,21 @@ final class AgentServiceTests: XCTestCase {
     XCTAssertLessThan(Date().timeIntervalSince(start), 3)
     XCTAssertThrowsError(try HostCommand.run(["/bin/sh", "-c", "sleep 10"], cancelled: { true }))
   }
+  #if os(macOS)
+    func testACommandGetsOnlyItsThreeStandardDescriptors() throws {
+      // A descriptor without close-on-exec, like the write end of another call's pipe.
+      let open = Darwin.open("/dev/null", O_RDONLY)
+      XCTAssertGreaterThanOrEqual(open, 0)
+      let inherited: Int32 = 47
+      XCTAssertEqual(dup2(open, inherited), inherited)
+      close(open)
+      defer { close(inherited) }
+      let result = try HostCommand.run([
+        "/bin/sh", "-c", "if true <&47; then echo open; else echo closed; fi",
+      ])
+      XCTAssertEqual(String(decoding: result.1, as: UTF8.self), "closed\n")
+    }
+  #endif
   func testACommandThatEndsAtOnceReturnsAtOnce() throws {
     // One slow start on a busy machine must not fail the test, so the middle of five counts.
     var seconds: [TimeInterval] = []

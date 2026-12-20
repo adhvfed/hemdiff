@@ -316,9 +316,15 @@ char *hmd_read_evidence(int directory, const char *name, size_t *length, size_t 
 int hmd_run(const char *const *argv, char **output, size_t *length,
             int seconds, size_t limit, int (*cancelled)(void *), void *context) {
     int descriptors[2];
+#ifdef __APPLE__
+    // macOS has no pipe2. The spawn below closes every descriptor that the file actions do
+    // not set, so a pipe of another call that is open at this moment does not reach the child.
     if (pipe(descriptors)) return -1;
     fcntl(descriptors[0], F_SETFD, FD_CLOEXEC);
     fcntl(descriptors[1], F_SETFD, FD_CLOEXEC);
+#else
+    if (pipe2(descriptors, O_CLOEXEC)) return -1;
+#endif
     fcntl(descriptors[0], F_SETFL, O_NONBLOCK);
     posix_spawn_file_actions_t actions;
     posix_spawn_file_actions_init(&actions);
@@ -329,7 +335,11 @@ int hmd_run(const char *const *argv, char **output, size_t *length,
     posix_spawn_file_actions_addclose(&actions, descriptors[1]);
     posix_spawnattr_t attributes;
     posix_spawnattr_init(&attributes);
+#ifdef __APPLE__
+    posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_CLOEXEC_DEFAULT);
+#else
     posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP);
+#endif
     posix_spawnattr_setpgroup(&attributes, 0);
 
     // The caller's repository overrides must not substitute an index/worktree/config.
