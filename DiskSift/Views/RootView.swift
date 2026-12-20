@@ -88,7 +88,10 @@ private struct ScanStatus: View {
                 ProgressView().controlSize(.small)
             }
             VStack(alignment: .leading, spacing: 1) {
-                Text(title).font(.caption.weight(.medium)).lineLimit(1)
+                // "Scanned 5 min. ago" counts from the moment it is drawn, so it is drawn every minute.
+                TimelineView(.everyMinute) { _ in
+                    Text(title).font(.caption.weight(.medium)).lineLimit(1)
+                }
                 Text(detail).font(.caption2).foregroundStyle(.secondary).lineLimit(1).monospacedDigit()
             }
             Spacer(minLength: 4)

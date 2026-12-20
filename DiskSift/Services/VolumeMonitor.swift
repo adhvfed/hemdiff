@@ -1,4 +1,35 @@
+import Combine
 import Foundation
+
+/// The free space of the startup disk as it was last read.
+///
+/// The disk is read every few seconds. Kept in `AppModel`, each reading would draw every
+/// view of the window again, because they all watch the model. Only the views that show
+/// the free space watch this object.
+@MainActor
+final class DiskSpace: ObservableObject {
+    @Published private(set) var volume: VolumeSnapshot?
+
+    /// The smallest change of the free space that the views animate.
+    static let animatedChange: Int64 = 100_000_000
+
+    /// The latest reading differs from the one before by `animatedChange` or more.
+    ///
+    /// The views roll the number and move the bar for such a change only. On a disk in use
+    /// the free space changes a little with every reading, and an animation for each
+    /// reading keeps the window drawing all the time.
+    private(set) var changedVisibly = false
+
+    var pressure: DiskPressure { volume.map(DiskPressure.init) ?? .fine }
+
+    /// Takes a new reading. A reading with the same numbers as the last one changes nothing.
+    func record(_ reading: VolumeSnapshot) {
+        if let volume, volume.name == reading.name, volume.totalBytes == reading.totalBytes,
+           volume.availableBytes == reading.availableBytes { return }
+        changedVisibly = volume.map { abs($0.availableBytes - reading.availableBytes) >= Self.animatedChange } ?? false
+        volume = reading
+    }
+}
 
 struct VolumeMonitor: Sendable {
     /// An answer to give instead of reading the disk. Tests set it to describe a full disk.

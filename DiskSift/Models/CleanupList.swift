@@ -19,7 +19,74 @@ struct CleanupGroup: Identifiable, Equatable {
     var count: Int { artifacts.count + worktrees.count }
 }
 
+/// One line of the Clean Up list: the head of a card, or one row inside it.
+///
+/// The list is drawn line by line. A card with hundreds of folders then only builds
+/// the rows that are on screen.
+struct CleanupLine: Identifiable, Equatable {
+    enum Content: Equatable {
+        /// The head of a card: the title, the size and the check box for all of its rows.
+        case header(CleanupGroup)
+        case artifact(Artifact)
+        case worktree(Worktree)
+        /// The button that shows or hides the worktrees that stay.
+        case keptToggle(groupID: String, count: Int, isShowing: Bool)
+    }
+
+    let id: String
+    let content: Content
+    /// A thin line is drawn above this line, to set it apart from the row before it.
+    var hasDivider = false
+    /// This is the bottom line of its card.
+    var endsCard = false
+
+    var isHeader: Bool {
+        if case .header = content { return true }
+        return false
+    }
+}
+
 enum CleanupList {
+    /// The cards as lines, in the order they are drawn.
+    /// `collapsed` holds the cards that only show their head. `showingKept` holds the cards
+    /// that list the worktrees that stay. A card with nothing to remove always lists them.
+    static func lines(
+        for groups: [CleanupGroup],
+        collapsed: Set<CleanupGroup.ID>,
+        showingKept: Set<CleanupGroup.ID>
+    ) -> [CleanupLine] {
+        var lines: [CleanupLine] = []
+        for group in groups {
+            lines.append(CleanupLine(id: "header:" + group.id, content: .header(group)))
+            if !collapsed.contains(group.id) {
+                for artifact in group.artifacts {
+                    lines.append(CleanupLine(id: "artifact:" + artifact.id, content: .artifact(artifact), hasDivider: true))
+                }
+                for worktree in group.worktrees {
+                    lines.append(CleanupLine(id: "worktree:" + worktree.id, content: .worktree(worktree), hasDivider: true))
+                }
+                if !group.keptWorktrees.isEmpty {
+                    let firstKept = lines.count
+                    let isShowing = showingKept.contains(group.id) || group.count == 0
+                    if isShowing {
+                        for worktree in group.keptWorktrees {
+                            lines.append(CleanupLine(id: "worktree:" + worktree.id, content: .worktree(worktree)))
+                        }
+                    }
+                    if group.count > 0 {
+                        lines.append(CleanupLine(
+                            id: "kept:" + group.id,
+                            content: .keptToggle(groupID: group.id, count: group.keptWorktrees.count, isShowing: isShowing)
+                        ))
+                    }
+                    lines[firstKept].hasDivider = true
+                }
+            }
+            lines[lines.count - 1].endsCard = true
+        }
+        return lines
+    }
+
     /// The cards for the Clean Up list, largest first.
     /// `category` nil shows everything. `search` matches any part of a path.
     static func groups(

@@ -51,7 +51,7 @@ final class DiskAlert: NSObject, UNUserNotificationCenterDelegate {
         self.openMainWindow = openMainWindow
         UNUserNotificationCenter.current().delegate = self
         askForPermission()
-        model.$volume
+        model.disk.$volume
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.diskWasRead() }
             .store(in: &observations)
@@ -70,7 +70,9 @@ final class DiskAlert: NSObject, UNUserNotificationCenterDelegate {
 
     private func diskWasRead() {
         guard let model, let volume = model.volume, Self.isEnabled(in: defaults) else { return }
-        let plan = model.immediateCleanup
+        // The alert can only be due on an almost full disk. On every other reading the
+        // list of folders to delete is not needed, so it is not worked out.
+        let plan = model.pressure == .critical ? model.immediateCleanup : ImmediateCleanup(artifacts: [])
         let canFree = !plan.isEmpty && !model.isCleanupBlocked && !model.isShowingSetup
         guard schedule.isDue(pressure: model.pressure, canFree: canFree) else { return }
 

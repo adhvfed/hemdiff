@@ -8,31 +8,40 @@ struct CleanupView: View {
     @State private var collapsed = Set<String>()
     @State private var showsKept = Set<String>()
 
-    /// Build output and caches old enough for the age chosen in the age scale.
-    private var shownArtifacts: [Artifact] {
-        let age = model.minimumAge
-        return model.snapshot.artifacts.filter { ImmediateCleanup.isOldEnough($0, for: age) }
-    }
-
-    private var groups: [CleanupGroup] {
-        CleanupList.groups(
-            artifacts: shownArtifacts,
-            worktrees: model.worktrees,
-            category: category,
-            search: search
-        )
-    }
+    /// Space between two cards in the list.
+    private static let cardSpacing: CGFloat = 10
 
     var body: some View {
-        let groups = groups
+        // The page is drawn again at the start of every minute. An age on it, such as
+        // "used 2 days ago", then stays right while nothing else changes.
+        TimelineView(.everyMinute) { minute in
+            page(now: minute.date)
+        }
+        .safeAreaInset(edge: .bottom, spacing: 0) { CleanupBar() }
+        .searchable(text: $search, placement: .toolbar, prompt: "Filter folders")
+        .navigationTitle("Clean Up")
+        .onDisappear {
+            if !model.isMenuBarCleanupReview { model.cancelCleanupReview() }
+        }
+    }
+
+    private func page(now: Date) -> some View {
+        let age = model.minimumAge
+        // Build output and caches old enough for the age chosen in the age scale.
+        let shown = model.snapshot.artifacts.filter { ImmediateCleanup.isOldEnough($0, for: age, now: now) }
+        // Folders the age scale keeps out of the list, because something wrote to them too recently.
+        let hidden = model.snapshot.artifacts.filter { !ImmediateCleanup.isOldEnough($0, for: age, now: now) }
+        let groups = CleanupList.groups(
+            artifacts: shown, worktrees: model.worktrees, category: category, search: search)
+        let lines = CleanupList.lines(for: groups, collapsed: collapsed, showingKept: showsKept)
         let largest = groups.lazy
             .flatMap { $0.artifacts.map(\.allocatedBytes) + $0.worktrees.map(\.allocatedBytes) }
             .max() ?? 1
 
-        VStack(spacing: 0) {
+        return VStack(spacing: 0) {
             VStack(alignment: .leading, spacing: 16) {
-                DiskHeader()
-                if !model.snapshot.artifacts.isEmpty { AgeScale() }
+                DiskHeader(disk: model.disk)
+                if !model.snapshot.artifacts.isEmpty { AgeScale(now: now) }
                 if hasAnything {
                     HStack(spacing: 10) {
                         CategoryChips(category: $category)
@@ -47,19 +56,15 @@ struct CleanupView: View {
                 emptyState
             } else {
                 ScrollView {
-                    LazyVStack(alignment: .leading, spacing: 10) {
-                        ForEach(groups) { group in
-                            CleanupGroupCard(
-                                group: group,
-                                largestBytes: largest,
-                                isCollapsed: collapsed.contains(group.id),
-                                showsKept: showsKept.contains(group.id) || group.count == 0,
-                                toggleCollapsed: { collapsed.formSymmetricDifference([group.id]) },
-                                toggleKept: { showsKept.formSymmetricDifference([group.id]) }
-                            )
+                    LazyVStack(alignment: .leading, spacing: 0) {
+                        ForEach(lines) { line in
+                            content(of: line, largestBytes: largest, now: now)
+                                .modifier(CardPiece(isTop: line.isHeader, isBottom: line.endsCard, hasDivider: line.hasDivider))
+                                .padding(.top, line.isHeader && line.id != lines.first?.id ? Self.cardSpacing : 0)
                         }
-                        newerFoldersNote
-                        if groups.isEmpty, hiddenByAge.isEmpty {
+                        newerFoldersNote(hidden)
+                            .padding(.top, lines.isEmpty ? 0 : Self.cardSpacing)
+                        if groups.isEmpty, hidden.isEmpty {
                             ReviewEmptyState(
                                 title: search.isEmpty ? "Nothing in this category" : "No folder matches “\(search)”",
                                 detail: search.isEmpty ? "Choose All to see everything that can be deleted."
@@ -73,23 +78,64 @@ struct CleanupView: View {
                 }
             }
         }
-        .safeAreaInset(edge: .bottom, spacing: 0) { CleanupBar() }
-        .searchable(text: $search, placement: .toolbar, prompt: "Filter folders")
-        .navigationTitle("Clean Up")
-        .onDisappear {
-            if !model.isMenuBarCleanupReview { model.cancelCleanupReview() }
+    }
+
+    /// What one line of the list shows. Each row receives its own data as plain values,
+    /// so it is only drawn again when one of them changes.
+    @ViewBuilder
+    private func content(of line: CleanupLine, largestBytes: Int64, now: Date) -> some View {
+        switch line.content {
+        case .header(let group):
+            CleanupCardHeader(
+                group: group,
+                mark: mark(of: group),
+                isCollapsed: collapsed.contains(group.id),
+                isDeleting: model.isDeleting,
+                model: model,
+                toggleCollapsed: { collapsed.formSymmetricDifference([group.id]) }
+            ).equatable()
+        case .artifact(let artifact):
+            ArtifactRow(
+                artifact: artifact,
+                largestBytes: largestBytes,
+                isChecked: model.selectedArtifactIDs.contains(artifact.id),
+                isDeleting: model.isDeleting,
+                isWorking: model.reclaimingArtifactIDs.contains(artifact.id),
+                canDelete: !model.isCleanupBlocked,
+                now: now,
+                model: model
+            ).equatable()
+        case .worktree(let worktree):
+            WorktreeRow(
+                worktree: worktree,
+                largestBytes: largestBytes,
+                isChecked: model.selectedWorktreeIDs.contains(worktree.id),
+                isDeleting: model.isDeleting,
+                canDelete: !model.isCleanupBlocked,
+                now: now,
+                model: model
+            ).equatable()
+        case .keptToggle(let groupID, let count, let isShowing):
+            Button { showsKept.formSymmetricDifference([groupID]) } label: {
+                Text(isShowing ? "Hide the worktrees that stay"
+                     : "\(count) more \(count == 1 ? "worktree stays" : "worktrees stay"), in use or with unsaved work")
+                    .font(.caption).foregroundStyle(.secondary)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                    .padding(.leading, 42).padding(.vertical, 7).contentShape(Rectangle())
+            }.buttonStyle(.plain)
         }
     }
 
-    /// Folders the age scale keeps out of the list, because something wrote to them too recently.
-    private var hiddenByAge: [Artifact] {
-        let age = model.minimumAge
-        return model.snapshot.artifacts.filter { !ImmediateCleanup.isOldEnough($0, for: age) }
+    /// The check box in the head of a card: on when every row of the card is checked.
+    private func mark(of group: CleanupGroup) -> CheckMark.State {
+        let checked = group.artifacts.lazy.filter { model.selectedArtifactIDs.contains($0.id) }.count
+            + group.worktrees.lazy.filter { model.selectedWorktreeIDs.contains($0.id) }.count
+        if checked == 0 { return .off }
+        return checked == group.count ? .on : .some
     }
 
     @ViewBuilder
-    private var newerFoldersNote: some View {
-        let hidden = hiddenByAge
+    private func newerFoldersNote(_ hidden: [Artifact]) -> some View {
         if !hidden.isEmpty {
             HStack(spacing: 10) {
                 Image(systemName: "clock").foregroundStyle(.secondary)
@@ -174,23 +220,24 @@ struct CleanupView: View {
 /// The free space in large type, with a bar that shows what fills the rest of the disk.
 struct DiskHeader: View {
     @EnvironmentObject private var model: AppModel
+    @ObservedObject var disk: DiskSpace
 
     var body: some View {
         VStack(alignment: .leading, spacing: 12) {
-            if let volume = model.volume {
+            if let volume = disk.volume {
                 HStack(alignment: .lastTextBaseline, spacing: 8) {
                     Text(ByteText.compact(volume.availableBytes))
                         .font(.system(size: 40, weight: .bold, design: .rounded)).tracking(-1)
                         .monospacedDigit().contentTransition(.numericText())
-                        .foregroundStyle(DiskSiftTheme.color(for: model.pressure))
+                        .foregroundStyle(DiskSiftTheme.color(for: disk.pressure))
                         .lineLimit(1).fixedSize()
                     Text(VolumeMonitor.isPretending ? "free (pretend)" : "free").font(.system(size: 20, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
                     Spacer(minLength: 12)
                     Text("\(ByteText.compact(volume.usedBytes)) used of \(ByteText.compact(volume.totalBytes))")
                         .font(.callout).foregroundStyle(.secondary).monospacedDigit().lineLimit(1)
                 }
-                .animation(.snappy, value: volume.availableBytes)
-                DiskBar(volume: volume, segments: segments)
+                .animation(disk.changedVisibly ? .snappy : nil, value: volume.availableBytes)
+                DiskBar(volume: volume, segments: segments, animatesFreeSpace: disk.changedVisibly)
                 HStack(spacing: 12) {
                     Text(advice).font(.callout).foregroundStyle(.secondary).lineLimit(1)
                     Spacer(minLength: 8)
@@ -213,7 +260,7 @@ struct DiskHeader: View {
 
     private var advice: String {
         let freeable = model.freeableBytes
-        let prefix = switch model.pressure {
+        let prefix = switch disk.pressure {
         case .critical: "The disk is almost full. "
         case .low: "The disk is getting full. "
         case .fine: ""
@@ -238,6 +285,8 @@ struct DiskBar: View {
 
     let volume: VolumeSnapshot
     let segments: [Segment]
+    /// False for a change of the free space that is too small to see the bar move.
+    var animatesFreeSpace = true
 
     var body: some View {
         GeometryReader { proxy in
@@ -253,7 +302,7 @@ struct DiskBar: View {
             }
             .clipShape(Capsule())
             .animation(.snappy, value: segments)
-            .animation(.snappy, value: volume.availableBytes)
+            .animation(animatesFreeSpace ? .snappy : nil, value: volume.availableBytes)
         }
         .frame(height: 10)
         .accessibilityElement(children: .ignore)
@@ -311,69 +360,32 @@ struct CategoryChips: View {
     }
 }
 
-// MARK: - Group card
+// MARK: - Card
 
-struct CleanupGroupCard: View {
-    @EnvironmentObject private var model: AppModel
+/// The head of a card in the Clean Up list.
+struct CleanupCardHeader: View, Equatable {
     let group: CleanupGroup
-    let largestBytes: Int64
+    let mark: CheckMark.State
     let isCollapsed: Bool
-    let showsKept: Bool
+    /// A delete runs. The check box does nothing until it ends.
+    let isDeleting: Bool
+    /// Receives what the user does with the head. The head does not watch it, so a change
+    /// elsewhere in the app does not draw the head again.
+    let model: AppModel
     let toggleCollapsed: () -> Void
-    let toggleKept: () -> Void
 
-    private var mark: CheckMark.State {
-        let artifacts = Set(group.artifacts.map(\.id))
-        let worktrees = Set(group.worktrees.map(\.id))
-        let checked = artifacts.intersection(model.selectedArtifactIDs).count
-            + worktrees.intersection(model.selectedWorktreeIDs).count
-        if checked == 0 { return .off }
-        return checked == group.count ? .on : .some
+    nonisolated static func == (old: CleanupCardHeader, new: CleanupCardHeader) -> Bool {
+        old.group == new.group && old.mark == new.mark
+            && old.isCollapsed == new.isCollapsed && old.isDeleting == new.isDeleting
     }
 
     var body: some View {
-        VStack(spacing: 0) {
-            header
-            if !isCollapsed {
-                ForEach(group.artifacts) { artifact in
-                    Divider().padding(.leading, 42).opacity(0.5)
-                    ArtifactRow(artifact: artifact, largestBytes: largestBytes)
-                }
-                ForEach(group.worktrees) { worktree in
-                    Divider().padding(.leading, 42).opacity(0.5)
-                    WorktreeRow(worktree: worktree, largestBytes: largestBytes)
-                }
-                if !group.keptWorktrees.isEmpty {
-                    Divider().padding(.leading, 42).opacity(0.5)
-                    if showsKept {
-                        ForEach(group.keptWorktrees) { worktree in
-                            WorktreeRow(worktree: worktree, largestBytes: largestBytes)
-                        }
-                    }
-                    if group.count > 0 {
-                        Button(action: toggleKept) {
-                            Text(showsKept ? "Hide the worktrees that stay"
-                                 : "\(group.keptWorktrees.count) more \(group.keptWorktrees.count == 1 ? "worktree stays" : "worktrees stay"), in use or with unsaved work")
-                                .font(.caption).foregroundStyle(.secondary)
-                                .frame(maxWidth: .infinity, alignment: .leading)
-                                .padding(.leading, 42).padding(.vertical, 7).contentShape(Rectangle())
-                        }.buttonStyle(.plain)
-                    }
-                }
-            }
-        }
-        .background(DiskSiftTheme.card, in: RoundedRectangle(cornerRadius: 10))
-        .clipShape(RoundedRectangle(cornerRadius: 10))
-        .overlay(RoundedRectangle(cornerRadius: 10).strokeBorder(DiskSiftTheme.hairline, lineWidth: 1))
-    }
-
-    private var header: some View {
         HStack(spacing: 12) {
             Button(action: toggleGroup) {
-                CheckMark(state: mark, isEnabled: group.count > 0 && !model.isDeleting)
+                CheckMark(state: mark, isEnabled: group.count > 0 && !isDeleting)
             }
             .buttonStyle(.plain)
-            .disabled(group.count == 0 || model.isDeleting)
+            .disabled(group.count == 0 || isDeleting)
             .accessibilityLabel("Check everything in \(group.title)")
 
             VStack(alignment: .leading, spacing: 1) {
@@ -407,5 +419,40 @@ struct CleanupGroupCard: View {
             model.select(group.artifacts)
             model.select(group.worktrees)
         }
+    }
+}
+
+/// Draws one line of the list as a piece of its card: the card's background, and the part
+/// of the card's outline that runs along this line.
+struct CardPiece: ViewModifier {
+    /// The line is the top of its card, so its upper corners are round.
+    let isTop: Bool
+    /// The line is the bottom of its card, so its lower corners are round.
+    let isBottom: Bool
+    /// A thin line above the content sets it apart from the row before it.
+    let hasDivider: Bool
+
+    private static let cornerRadius: CGFloat = 10
+
+    func body(content: Content) -> some View {
+        VStack(spacing: 0) {
+            if hasDivider { Divider().padding(.leading, 42).opacity(0.5) }
+            content
+        }
+        .background(DiskSiftTheme.card)
+        .overlay {
+            // The outline of a whole card. Where the card goes on above or below this line,
+            // the outline reaches past the line, and only its two sides show.
+            RoundedRectangle(cornerRadius: Self.cornerRadius)
+                .strokeBorder(DiskSiftTheme.hairline, lineWidth: 1)
+                .padding(.top, isTop ? 0 : -2 * Self.cornerRadius)
+                .padding(.bottom, isBottom ? 0 : -2 * Self.cornerRadius)
+        }
+        .clipShape(UnevenRoundedRectangle(
+            topLeadingRadius: isTop ? Self.cornerRadius : 0,
+            bottomLeadingRadius: isBottom ? Self.cornerRadius : 0,
+            bottomTrailingRadius: isBottom ? Self.cornerRadius : 0,
+            topTrailingRadius: isTop ? Self.cornerRadius : 0
+        ))
     }
 }

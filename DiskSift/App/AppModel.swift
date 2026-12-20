@@ -7,8 +7,12 @@ import Foundation
 final class AppModel: ObservableObject {
     // MARK: Scan results
 
-    @Published private(set) var snapshot: DiskSnapshot
-    @Published private(set) var volume: VolumeSnapshot?
+    @Published private(set) var snapshot: DiskSnapshot {
+        didSet { freeableByCategory = nil }
+    }
+    /// The free space of the startup disk. It has an object of its own, so a new reading
+    /// draws only the views that show the free space again.
+    let disk = DiskSpace()
     @Published private(set) var isScanning = false
     @Published private(set) var scanProgress: ScanProgress?
     @Published private(set) var scanRoots: [URL]
@@ -34,7 +38,9 @@ final class AppModel: ObservableObject {
 
     // MARK: Worktrees
 
-    @Published private(set) var worktrees: [Worktree] = []
+    @Published private(set) var worktrees: [Worktree] = [] {
+        didSet { freeableByCategory = nil }
+    }
     @Published private(set) var isInspectingWorktrees = false
 
     // MARK: Files and Trash
@@ -71,6 +77,10 @@ final class AppModel: ObservableObject {
     private let cleanup: InteractiveCleanup
     private let worktreeInspector: WorktreeInspector
     private let openApps: @MainActor () -> Set<String>
+    /// The last answer of `openApps`, with the uptime at which it was read.
+    private var recentOpenApps: (identifiers: Set<String>, readAt: TimeInterval)?
+    /// The answer of `freeableBytes(_:)` for the current list. Every part of the window asks for it.
+    private var freeableByCategory: [CleanupCategory: Int64]?
     private var isStopRequested = false
     /// Set by Stop. The delete reads it from its own threads.
     private var cleanupStop = CancelFlag()
@@ -104,6 +114,9 @@ final class AppModel: ObservableObject {
     /// The age at which Hemdiff scans on its own while it only sits in the menu bar.
     /// With a list that is never older, Free Space Now knows what to delete when it is needed.
     static let backgroundScanInterval: TimeInterval = 6 * 60 * 60
+    /// How long the views use one answer about the open apps. Asking macOS takes one
+    /// message per open app, and the views ask on every redraw.
+    static let openAppsLifetime: TimeInterval = 15
     private static let rootsDefaultsKey = "scanRootPaths"
     private static let automaticScanKey = "scansAutomatically"
     private static let minimumAgeKey = "freeNowMinimumAge"
@@ -274,7 +287,7 @@ final class AppModel: ObservableObject {
 
     func refreshVolume() {
         do {
-            volume = try volumeMonitor.measure()
+            disk.record(try volumeMonitor.measure())
         } catch {
             errorMessage = "Disk capacity could not be refreshed: \(error.localizedDescription)"
         }
@@ -364,23 +377,26 @@ final class AppModel: ObservableObject {
         }
     }
 
-    var pressure: DiskPressure { volume.map(DiskPressure.init) ?? .fine }
+    var volume: VolumeSnapshot? { disk.volume }
+
+    var pressure: DiskPressure { disk.pressure }
 
     /// How much each category of the Clean Up list can free.
     /// Build output inside a removable worktree counts as build output, not as worktree.
     func freeableBytes(_ category: CleanupCategory) -> Int64 {
-        switch category {
-        case .buildOutput, .caches:
-            return snapshot.artifacts.lazy
-                .filter { $0.kind.category == category }
-                .reduce(0) { $0 + $1.allocatedBytes }
-        case .worktrees:
-            let removable = worktrees.filter(\.isRemovable)
-            let inside = snapshot.artifacts.lazy
-                .filter { artifact in removable.contains { PathSafety.contains(path: artifact.path, in: $0.path) } }
-                .reduce(Int64(0)) { $0 + $1.allocatedBytes }
-            return max(0, removable.reduce(0) { $0 + $1.allocatedBytes } - inside)
+        if let known = freeableByCategory { return known[category] ?? 0 }
+        var bytes: [CleanupCategory: Int64] = [:]
+        let removable = worktrees.filter(\.isRemovable)
+        var insideWorktrees: Int64 = 0
+        for artifact in snapshot.artifacts {
+            bytes[artifact.kind.category, default: 0] += artifact.allocatedBytes
+            if removable.contains(where: { PathSafety.contains(path: artifact.path, in: $0.path) }) {
+                insideWorktrees += artifact.allocatedBytes
+            }
         }
+        bytes[.worktrees] = max(0, removable.reduce(0) { $0 + $1.allocatedBytes } - insideWorktrees)
+        freeableByCategory = bytes
+        return bytes[category] ?? 0
     }
 
     var freeableBytes: Int64 {
@@ -494,20 +510,42 @@ final class AppModel: ObservableObject {
     }
 
     /// What the Free Now button deletes at this moment.
-    var immediateCleanup: ImmediateCleanup {
-        ImmediateCleanup(artifacts: snapshot.artifacts, minimumAge: minimumAge, appsRunning: openApps())
+    var immediateCleanup: ImmediateCleanup { immediateCleanup(at: Date()) }
+
+    /// What the Free Now button deletes at `now`. A view that is drawn for one moment
+    /// passes that moment, so the button and the list next to it agree.
+    func immediateCleanup(at now: Date) -> ImmediateCleanup {
+        ImmediateCleanup(
+            artifacts: snapshot.artifacts, minimumAge: minimumAge,
+            appsRunning: openAppsForDisplay(), now: now)
     }
 
     /// What Free Now would delete at each age the window offers.
-    var ageAmounts: [AgeAmount] {
-        ImmediateCleanup.amounts(artifacts: snapshot.artifacts, appsRunning: openApps())
+    var ageAmounts: [AgeAmount] { ageAmounts(at: Date()) }
+
+    func ageAmounts(at now: Date) -> [AgeAmount] {
+        ImmediateCleanup.amounts(artifacts: snapshot.artifacts, appsRunning: openAppsForDisplay(), now: now)
+    }
+
+    /// The open apps, from an answer that is at most `openAppsLifetime` old.
+    private func openAppsForDisplay() -> Set<String> {
+        let now = ProcessInfo.processInfo.systemUptime
+        if let recent = recentOpenApps, now - recent.readAt < Self.openAppsLifetime { return recent.identifiers }
+        return readOpenApps()
+    }
+
+    private func readOpenApps() -> Set<String> {
+        let identifiers = openApps()
+        recentOpenApps = (identifiers, ProcessInfo.processInfo.systemUptime)
+        return identifiers
     }
 
     /// Deletes what `immediateCleanup` lists, starting at once and without a review.
     /// Returns when the cleanup is done. `clickedAt` is the `ClickTime` of the click.
     func freeSpaceNow(clickedAt: TimeInterval? = nil) async {
         guard !isCleanupBlocked, !isShowingSetup else { return }
-        let plan = immediateCleanup
+        // The cache of an app that opened a moment ago must stay, so the apps are read now.
+        let plan = ImmediateCleanup(artifacts: snapshot.artifacts, minimumAge: minimumAge, appsRunning: readOpenApps())
         guard !plan.isEmpty else { return }
         let service = cleanup
         let proofs = untrackedProofs

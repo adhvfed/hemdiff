@@ -6,12 +6,14 @@ import SwiftUI
 /// scale shows at a glance how much an older or a younger limit costs.
 struct AgeScale: View {
     @EnvironmentObject private var model: AppModel
+    /// The moment the ages count from. The list next to the scale counts from the same one.
+    let now: Date
 
     var body: some View {
-        let amounts = model.ageAmounts
+        let amounts = model.ageAmounts(at: now)
         let selected = model.minimumAge
         let largest = max(amounts.map(\.bytes).max() ?? 0, 1)
-        let plan = model.immediateCleanup
+        let plan = model.immediateCleanup(at: now)
 
         VStack(alignment: .leading, spacing: 12) {
             HStack(alignment: .center, spacing: 12) {

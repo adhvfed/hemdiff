@@ -1,3 +1,4 @@
+import Combine
 import Foundation
 import XCTest
 @testable import DiskSift
@@ -181,6 +182,56 @@ final class FreeSpaceNowTests: XCTestCase {
 
         XCTAssertEqual(model.run?.failures, [])
         XCTAssertFalse(FileManager.default.fileExists(atPath: unused.path))
+    }
+
+    func testADiskReadingIsNotAChangeOfTheModelThatEveryViewWatches() throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let model = fixture.model(volume: disk(freeBytes: 100_000_000_000))
+        var modelChanges = 0
+        var diskChanges = 0
+        let modelWatch = model.objectWillChange.sink { modelChanges += 1 }
+        let diskWatch = model.disk.objectWillChange.sink { diskChanges += 1 }
+        defer { modelWatch.cancel(); diskWatch.cancel() }
+
+        model.refreshVolume()
+        model.refreshVolume()
+
+        XCTAssertEqual(model.volume?.availableBytes, 100_000_000_000)
+        XCTAssertEqual(modelChanges, 0, "The list of folders must not be drawn again for a disk reading")
+        XCTAssertEqual(diskChanges, 1, "The second reading says the same, so nothing is drawn for it")
+    }
+
+    func testTheFreeSpaceIsAnimatedOnlyForAChangeThatCanBeSeen() {
+        let space = DiskSpace()
+        space.record(disk(freeBytes: 20_000_000_000))
+        XCTAssertFalse(space.changedVisibly, "The first reading is no change")
+
+        space.record(disk(freeBytes: 20_030_000_000))
+        XCTAssertFalse(space.changedVisibly, "A disk in use changes this much between two readings")
+
+        space.record(disk(freeBytes: 22_000_000_000))
+        XCTAssertTrue(space.changedVisibly, "A cleanup freed 2 GB")
+
+        space.record(disk(freeBytes: 21_990_000_000))
+        XCTAssertFalse(space.changedVisibly)
+    }
+
+    func testViewsDrawnShortlyAfterEachOtherShareOneAnswerAboutTheOpenApps() throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        var questions = 0
+        let model = AppModel(
+            volumeMonitor: VolumeMonitor(fixed: disk(freeBytes: 100_000_000_000)),
+            snapshotStore: fixture.store, cleanup: InteractiveCleanup(quietInterval: 0),
+            openApps: { questions += 1; return [] },
+            homeDirectory: fixture.url, defaults: fixture.defaults, startsAutomatically: false)
+
+        _ = model.immediateCleanup
+        _ = model.ageAmounts
+        _ = model.immediateCleanup
+
+        XCTAssertEqual(questions, 1)
     }
 
     func testGitIsAskedAgainWhenTheIndexChangedOrThePauseHasPassed() throws {

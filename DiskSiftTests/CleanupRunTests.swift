@@ -271,6 +271,63 @@ final class CleanupListTests: XCTestCase {
         XCTAssertTrue(CleanupList.groups(artifacts: [target], worktrees: [], category: nil, search: "nothing").isEmpty)
     }
 
+    func testACardIsDrawnAsItsHeadAndOneLineForEachRow() {
+        let web = artifact(.nodeModules, "/w/shop/web/node_modules", project: "/w/shop/web", bytes: 300, repository: "/w/shop")
+        let api = artifact(.rustTarget, "/w/shop/api/target", project: "/w/shop/api", bytes: 500, repository: "/w/shop")
+        let tool = artifact(.rustTarget, "/w/tool/target", project: "/w/tool", bytes: 900)
+        let groups = CleanupList.groups(artifacts: [web, api, tool], worktrees: [], category: nil, search: "")
+
+        let lines = CleanupList.lines(for: groups, collapsed: [], showingKept: [])
+
+        XCTAssertEqual(lines.map(\.id), [
+            "header:" + groups[0].id, "artifact:" + tool.id,
+            "header:" + groups[1].id, "artifact:" + api.id, "artifact:" + web.id,
+        ])
+        XCTAssertEqual(lines.map(\.isHeader), [true, false, true, false, false])
+        XCTAssertEqual(lines.map(\.endsCard), [false, true, false, false, true])
+        XCTAssertEqual(lines.map(\.hasDivider), [false, true, false, true, true])
+        XCTAssertEqual(Set(lines.map(\.id)).count, lines.count, "The list tells its lines apart by id")
+    }
+
+    func testACollapsedCardIsDrawnAsItsHeadOnly() {
+        let api = artifact(.rustTarget, "/w/shop/api/target", project: "/w/shop/api", bytes: 500)
+        let tool = artifact(.rustTarget, "/w/tool/target", project: "/w/tool", bytes: 900)
+        let groups = CleanupList.groups(artifacts: [api, tool], worktrees: [], category: nil, search: "")
+
+        let lines = CleanupList.lines(for: groups, collapsed: [groups[0].id], showingKept: [])
+
+        XCTAssertEqual(lines.map(\.id), ["header:" + groups[0].id, "header:" + groups[1].id, "artifact:" + api.id])
+        XCTAssertEqual(lines.map(\.endsCard), [true, false, true])
+    }
+
+    func testTheWorktreesThatStayAreListedOnlyWhenAskedFor() {
+        func worktree(_ name: String, stays: Bool) -> Worktree {
+            Worktree(path: "/w/shop-trees/" + name, repositoryPath: "/w/shop", repositoryName: "shop",
+                     branch: name, allocatedBytes: 100, lastUsedAt: nil,
+                     verdict: stays ? .kept(.uncommittedChanges(1)) : .removable(.merged))
+        }
+        let merged = worktree("merged", stays: false)
+        let dirty = worktree("dirty", stays: true)
+        let groups = CleanupList.groups(artifacts: [], worktrees: [merged, dirty], category: nil, search: "")
+        let card = groups[0].id
+
+        let hidden = CleanupList.lines(for: groups, collapsed: [], showingKept: [])
+        XCTAssertEqual(hidden.map(\.id), ["header:" + card, "worktree:" + merged.id, "kept:" + card])
+        XCTAssertEqual(hidden.map(\.hasDivider), [false, true, true])
+        XCTAssertEqual(hidden.last?.content, .keptToggle(groupID: card, count: 1, isShowing: false))
+
+        let shown = CleanupList.lines(for: groups, collapsed: [], showingKept: [card])
+        XCTAssertEqual(shown.map(\.id), ["header:" + card, "worktree:" + merged.id, "worktree:" + dirty.id, "kept:" + card])
+        XCTAssertEqual(shown.map(\.hasDivider), [false, true, true, false])
+        XCTAssertEqual(shown.map(\.endsCard), [false, false, false, true])
+
+        // A card with nothing to remove has no button. It always lists what stays.
+        let onlyKept = CleanupList.groups(artifacts: [], worktrees: [dirty], category: .worktrees, search: "")
+        let always = CleanupList.lines(for: onlyKept, collapsed: [], showingKept: [])
+        XCTAssertEqual(always.map(\.id), ["header:" + card, "worktree:" + dirty.id])
+        XCTAssertEqual(always.map(\.endsCard), [false, true])
+    }
+
     func testDiskPressureFollowsTheFreeSpace() {
         func pressure(free: Int64, total: Int64 = 500_000_000_000) -> DiskPressure {
             DiskPressure(volume: VolumeSnapshot(name: "Disk", totalBytes: total, availableBytes: free, measuredAt: Date()))

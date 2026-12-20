@@ -38,7 +38,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
         diagnose("install")
         diskAlert?.install(model: model, openMainWindow: openMainWindow)
         closeWindowAfterLogin()
-        volumeObservation = model.$volume
+        volumeObservation = model.disk.$volume
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.updateFreeSpaceText() }
         if defaultsObservation == nil {
@@ -160,7 +160,7 @@ final class MenuBarController: NSObject, NSApplicationDelegate, NSPopoverDelegat
         } else {
             // Hidden quick actions do not need a live SwiftUI view tree.
             popover.contentViewController = NSHostingController(rootView:
-                MenuBarPanel(openMainWindow: { [weak self] in
+                MenuBarPanel(disk: model.disk, openMainWindow: { [weak self] in
                     self?.popover.performClose(nil)
                     self?.openMainWindow?()
                 }).environmentObject(model)

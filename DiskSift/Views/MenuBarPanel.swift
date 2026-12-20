@@ -4,6 +4,7 @@ import SwiftUI
 /// The panel under the menu bar icon: free space, the Free Space Now button,
 /// and the five largest cards of the Clean Up list.
 struct MenuBarPanel: View {
+    @ObservedObject var disk: DiskSpace
     var openMainWindow: (() -> Void)?
     @Environment(\.openWindow) private var openWindow
     @EnvironmentObject private var model: AppModel
@@ -56,20 +57,20 @@ struct MenuBarPanel: View {
                 Spacer()
                 if model.isBusy { ProgressView().controlSize(.small) }
             }
-            if let volume = model.volume {
+            if let volume = disk.volume {
                 HStack(alignment: .lastTextBaseline, spacing: 6) {
                     Text(ByteText.compact(volume.availableBytes))
                         .font(.system(size: 30, weight: .bold, design: .rounded)).tracking(-0.6)
                         .monospacedDigit().contentTransition(.numericText())
-                        .foregroundStyle(DiskSiftTheme.color(for: model.pressure))
+                        .foregroundStyle(DiskSiftTheme.color(for: disk.pressure))
                     Text(VolumeMonitor.isPretending ? "free (pretend)" : "free").font(.system(size: 15, weight: .medium, design: .rounded)).foregroundStyle(.secondary)
                     Spacer()
                     Text("of \(ByteText.compact(volume.totalBytes))").font(.caption).foregroundStyle(.secondary)
                 }
-                .animation(.snappy, value: volume.availableBytes)
+                .animation(disk.changedVisibly ? .snappy : nil, value: volume.availableBytes)
                 DiskBar(volume: volume, segments: CleanupCategory.allCases.map {
                     DiskBar.Segment(id: $0.rawValue, bytes: model.freeableBytes($0), color: DiskSiftTheme.color(for: $0))
-                })
+                }, animatesFreeSpace: disk.changedVisibly)
             }
         }
     }

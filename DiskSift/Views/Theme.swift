@@ -167,12 +167,11 @@ enum HemdiffBrand {
 }
 
 extension Date {
-    /// "3 weeks ago", or "today" for anything in the last day.
-    var agoText: String {
-        let seconds = Date().timeIntervalSince(self)
-        if seconds < 24 * 60 * 60 { return "today" }
+    /// "3 weeks ago" as seen from `now`, or "today" for anything in the day before it.
+    func agoText(asOf now: Date) -> String {
+        if now.timeIntervalSince(self) < 24 * 60 * 60 { return "today" }
         let formatter = RelativeDateTimeFormatter()
         formatter.unitsStyle = .full
-        return formatter.localizedString(for: self, relativeTo: Date())
+        return formatter.localizedString(for: self, relativeTo: now)
     }
 }

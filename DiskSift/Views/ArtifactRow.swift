@@ -131,10 +131,26 @@ struct CleanupRow<Icon: View>: View {
     }
 }
 
-struct ArtifactRow: View {
-    @EnvironmentObject private var model: AppModel
+struct ArtifactRow: View, Equatable {
     let artifact: Artifact
     let largestBytes: Int64
+    let isChecked: Bool
+    /// A delete runs. The row cannot be checked until it ends.
+    let isDeleting: Bool
+    /// Hemdiff is deleting this folder.
+    let isWorking: Bool
+    let canDelete: Bool
+    /// The moment the "used … ago" text counts from.
+    let now: Date
+    /// Receives what the user does with the row. The row does not watch it, so a change
+    /// elsewhere in the app does not draw the row again.
+    let model: AppModel
+
+    nonisolated static func == (old: ArtifactRow, new: ArtifactRow) -> Bool {
+        old.artifact == new.artifact && old.largestBytes == new.largestBytes
+            && old.isChecked == new.isChecked && old.isDeleting == new.isDeleting
+            && old.isWorking == new.isWorking && old.canDelete == new.canDelete && old.now == new.now
+    }
 
     var body: some View {
         CleanupRow(
@@ -144,12 +160,12 @@ struct ArtifactRow: View {
             bytes: artifact.allocatedBytes,
             largestBytes: largestBytes,
             color: DiskSiftTheme.color(for: artifact.kind.category),
-            mark: model.selectedArtifactIDs.contains(artifact.id) ? .on : .off,
-            isSelectable: !model.isDeleting,
-            isWorking: model.reclaimingArtifactIDs.contains(artifact.id),
+            mark: isChecked ? .on : .off,
+            isSelectable: !isDeleting,
+            isWorking: isWorking,
             path: artifact.path,
             toggle: { model.toggleSelection(artifact) },
-            delete: model.isCleanupBlocked ? nil : { model.requestCleanup([artifact]) }
+            delete: canDelete ? { model.requestCleanup([artifact]) } : nil
         ) {
             ArtifactIcon(kind: artifact.kind, size: 20)
         }
@@ -157,7 +173,7 @@ struct ArtifactRow: View {
     }
 
     private var detail: String {
-        let used = artifact.lastUsedAt.map { "used \($0.agoText)" }
+        let used = artifact.lastUsedAt.map { "used \($0.agoText(asOf: now))" }
         // A cache card already says which tool it is, so its rows only say when they were used.
         if artifact.kind.isKnownContainerArtifact {
             return used.map { $0.prefix(1).uppercased() + $0.dropFirst() } ?? artifact.kind.title
@@ -166,10 +182,24 @@ struct ArtifactRow: View {
     }
 }
 
-struct WorktreeRow: View {
-    @EnvironmentObject private var model: AppModel
+struct WorktreeRow: View, Equatable {
     let worktree: Worktree
     let largestBytes: Int64
+    let isChecked: Bool
+    /// A delete runs. The row cannot be checked until it ends.
+    let isDeleting: Bool
+    let canDelete: Bool
+    /// The moment the "used … ago" text counts from.
+    let now: Date
+    /// Receives what the user does with the row. The row does not watch it, so a change
+    /// elsewhere in the app does not draw the row again.
+    let model: AppModel
+
+    nonisolated static func == (old: WorktreeRow, new: WorktreeRow) -> Bool {
+        old.worktree == new.worktree && old.largestBytes == new.largestBytes
+            && old.isChecked == new.isChecked && old.isDeleting == new.isDeleting
+            && old.canDelete == new.canDelete && old.now == new.now
+    }
 
     var body: some View {
         CleanupRow(
@@ -179,11 +209,11 @@ struct WorktreeRow: View {
             bytes: worktree.allocatedBytes,
             largestBytes: largestBytes,
             color: DiskSiftTheme.amber,
-            mark: model.selectedWorktreeIDs.contains(worktree.id) ? .on : .off,
-            isSelectable: worktree.isRemovable && !model.isDeleting,
+            mark: isChecked ? .on : .off,
+            isSelectable: worktree.isRemovable && !isDeleting,
             path: worktree.path,
             toggle: { model.toggleSelection(worktree) },
-            delete: worktree.isRemovable && !model.isCleanupBlocked
+            delete: worktree.isRemovable && canDelete
                 ? { model.requestCleanup([], worktrees: [worktree]) } : nil
         ) {
             Image(systemName: worktree.isRemovable ? "arrow.triangle.branch" : "lock")
@@ -196,7 +226,7 @@ struct WorktreeRow: View {
 
     private var detail: String {
         var parts = [worktree.isRemovable ? worktree.verdict.summary : "Stays: " + worktree.verdict.summary]
-        if worktree.isRemovable, let date = worktree.lastUsedAt { parts.append("used \(date.agoText)") }
+        if worktree.isRemovable, let date = worktree.lastUsedAt { parts.append("used \(date.agoText(asOf: now))") }
         return parts.joined(separator: " · ")
     }
 }
