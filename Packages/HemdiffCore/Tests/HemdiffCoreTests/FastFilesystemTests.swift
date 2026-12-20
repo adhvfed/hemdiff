@@ -423,4 +423,62 @@ final class FastFilesystemTests: XCTestCase {
     try FileManager.default.createDirectory(at: empty, withIntermediateDirectories: true)
     XCTAssertNil(try FastFilesystem.measureDirectory(atPath: empty.path).newestModification)
   }
+
+  #if os(macOS)
+    /// The priority classes of the threads, other than the caller, that ran a callback.
+    private final class WorkerClasses: @unchecked Sendable {
+      private let lock = NSLock()
+      private var measure: [qos_class_t] = []
+      private var delete: [qos_class_t] = []
+      func record(deleting: Bool) {
+        let current = qos_class_self()
+        lock.withLock {
+          if deleting { delete.append(current) } else { measure.append(current) }
+        }
+      }
+      var all: (measure: [qos_class_t], delete: [qos_class_t]) { lock.withLock { (measure, delete) } }
+    }
+
+    func testWorkerThreadsRunAtThePriorityOfTheirCaller() throws {
+      let root = try makeTempDir()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let tree = root.appendingPathComponent("tree")
+      for outer in 0..<32 {
+        for inner in 0..<8 {
+          let folder = tree.appendingPathComponent("\(outer)/\(inner)")
+          try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+          try Data("x".utf8).write(to: folder.appendingPathComponent("file"))
+        }
+      }
+      let node = try DirectoryDescriptor(path: tree.path).stat()
+      let classes = WorkerClasses()
+      let done = DispatchSemaphore(value: 0)
+      let thread = Thread {
+        let caller = pthread_self()
+        func callback(deleting: Bool) -> Bool {
+          if pthread_equal(pthread_self(), caller) == 0 { classes.record(deleting: deleting) }
+          return false
+        }
+        _ = try? FastFilesystem.measureDirectory(
+          atPath: tree.path, maxThreads: 8, cancelled: { callback(deleting: false) })
+        _ = try? FastFilesystem.removeTree(
+          parentPath: root.path, name: "tree", expectedDevice: node.device,
+          expectedMountID: node.mountID, expectedInode: node.inode, maxThreads: 8,
+          cancelled: { callback(deleting: true) })
+        done.signal()
+      }
+      thread.qualityOfService = .utility
+      thread.start()
+      XCTAssertEqual(done.wait(timeout: .now() + 60), .success)
+
+      let (measure, delete) = classes.all
+      XCTAssertFalse(measure.isEmpty, "No measure worker ran a callback")
+      XCTAssertFalse(delete.isEmpty, "No delete worker ran a callback")
+      for qos in measure + delete {
+        XCTAssertLessThanOrEqual(qos.rawValue, QOS_CLASS_UTILITY.rawValue, "A worker ran at \(qos.rawValue)")
+        XCTAssertNotEqual(qos, QOS_CLASS_UNSPECIFIED)
+      }
+      XCTAssertFalse(FileManager.default.fileExists(atPath: tree.path))
+    }
+  #endif
 }

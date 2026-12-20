@@ -1605,6 +1605,11 @@ static int remove_dir(hmd_remove_state *st, int fd, int depth) {
         }
         // The open did not follow a link, so this is a real folder inside the tree. It
         // may be a newer one than the one `info` describes, when a build replaced it.
+        //
+        // From here on the folder is emptied through this descriptor. When another process
+        // renames it out of the tree during the delete, it is emptied at its new place. This
+        // limit is accepted: no check of the parent can be atomic with an unlink, so a check
+        // would only make the window smaller.
         hmd_stat child_st;
         if (hmd_stat_fd(child_fd, &child_st) != 0 ||
             child_st.device != st->expected_device ||
