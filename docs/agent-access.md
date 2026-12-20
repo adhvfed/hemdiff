@@ -282,8 +282,8 @@ polished distributed macOS release; do not disable OS protections to work around
 ## Reproducible validation
 
 ```sh
-swift test --package-path Packages/HemdiffAgent
-swift build --package-path Packages/HemdiffAgent
+swift test --package-path Packages/HemdiffAgent -Xswiftc -swift-version -Xswiftc 5
+swift build --package-path Packages/HemdiffAgent -Xswiftc -swift-version -Xswiftc 5
 python3 -B Packages/HemdiffAgent/Tests/Protocol/contract.py \
   Packages/HemdiffAgent/.build/debug/hemdiff
 ```

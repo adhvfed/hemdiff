@@ -10,6 +10,8 @@ destination="$TARGET_BUILD_DIR/$CONTENTS_FOLDER_PATH/Helpers/hemdiff"
 # Its own build folder, so a `swift build` in the package folder is never in the way.
 scratch="${BUILD_DIR%/Build/Products}/HemdiffAgent"
 # Xcode's build settings would point SwiftPM at the wrong SDK, so it starts with a clean environment.
+# Swift 5 language mode for every target. The MCP library is pinned to a version that
+# Swift 6.4 refuses in language mode 6 because of data-race errors.
 build=(env -i "HOME=$HOME" "PATH=/usr/bin:/bin:/usr/sbin:/sbin" "DEVELOPER_DIR=${DEVELOPER_DIR:-$(xcode-select -p)}"
   /usr/bin/xcrun swift build --package-path "$repo/Packages/HemdiffAgent" --scratch-path "$scratch"
   --configuration release --jobs "${HEMDIFF_BUILD_JOBS:-4}"

@@ -13,7 +13,10 @@ while [[ $# -gt 0 ]]; do
     *) echo "Usage: $0 [--debug] [--output DIRECTORY] [--swift-sdk IDENTIFIER]" >&2; exit 2 ;;
   esac
 done
-args=(--package-path "$repo/Packages/HemdiffAgent" --configuration "$configuration" --jobs "${HEMDIFF_BUILD_JOBS:-4}")
+# Swift 5 language mode for every target, like the build inside the app. The MCP library is
+# pinned to a version that Swift 6.4 refuses in language mode 6 because of data-race errors.
+args=(--package-path "$repo/Packages/HemdiffAgent" --configuration "$configuration" --jobs "${HEMDIFF_BUILD_JOBS:-4}"
+  -Xswiftc -swift-version -Xswiftc 5)
 if [[ -n "$sdk" ]]; then args+=(--swift-sdk "$sdk"); fi
 swift build "${args[@]}" --product hemdiff
 bin=$(swift build "${args[@]}" --show-bin-path)

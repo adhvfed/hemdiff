@@ -51,7 +51,7 @@ Before packaging a release:
 
 ```sh
 swift test --package-path Packages/HemdiffCore
-swift test --package-path Packages/HemdiffAgent
+swift test --package-path Packages/HemdiffAgent -Xswiftc -swift-version -Xswiftc 5
 python3 -B Packages/HemdiffAgent/Tests/Protocol/contract.py \
   Packages/HemdiffAgent/.build/debug/hemdiff
 xcodegen generate

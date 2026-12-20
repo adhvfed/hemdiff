@@ -239,10 +239,13 @@ signing and notarization path for public downloads.
 
 ```sh
 swift test --package-path Packages/HemdiffCore
-swift test --package-path Packages/HemdiffAgent
+swift test --package-path Packages/HemdiffAgent -Xswiftc -swift-version -Xswiftc 5
 xcodebuild -project DiskSift.xcodeproj -scheme DiskSift \
   -destination 'platform=macOS,arch=arm64' test CODE_SIGNING_ALLOWED=NO
 ```
+
+The two flags build the command-line tool in Swift 5 language mode. Its MCP
+library is pinned to a version that Swift 6.4 refuses in language mode 6.
 
 To see the app with an almost full disk, start it with
 `HEMDIFF_PRETEND_FREE_BYTES=1500000000` in its environment. The free space on
