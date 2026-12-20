@@ -23,6 +23,7 @@
 #ifdef __APPLE__
 #include <sys/attr.h>
 #include <sys/vnode.h>
+#include <pthread/qos.h>
 #endif
 
 #ifdef __linux__
@@ -431,6 +432,27 @@ int hmd_machine_id(char *output, size_t capacity) {
     output[count] = 0;
     return 0;
 #endif
+}
+
+// Starts a worker thread at the priority of the calling thread. A scan at utility priority
+// then stays out of the way of a build, and a delete that a person waits for keeps up.
+static int start_worker(pthread_t *thread, void *(*body)(void *), void *argument) {
+#ifdef __APPLE__
+    qos_class_t qos = QOS_CLASS_UNSPECIFIED;
+    int relative = 0;
+    if (pthread_get_qos_class_np(pthread_self(), &qos, &relative) == 0 &&
+        qos != QOS_CLASS_UNSPECIFIED) {
+        pthread_attr_t attributes;
+        if (pthread_attr_init(&attributes) == 0) {
+            int result = pthread_attr_set_qos_class_np(&attributes, qos, relative) == 0
+                ? pthread_create(thread, &attributes, body, argument)
+                : pthread_create(thread, NULL, body, argument);
+            pthread_attr_destroy(&attributes);
+            return result;
+        }
+    }
+#endif
+    return pthread_create(thread, NULL, body, argument);
 }
 
 static inline int64_t add_clamped_i64(int64_t a, int64_t b) {
@@ -1057,7 +1079,7 @@ int hmd_measure_tree(const char *root_path, int max_threads,
             pthread_t threads[7];
             int spawned = 0;
             for (int i = 0; i < extra_workers; i++) {
-                if (pthread_create(&threads[spawned], NULL, measure_worker_main, &st) == 0) {
+                if (start_worker(&threads[spawned], measure_worker_main, &st) == 0) {
                     spawned++;
                 }
             }
@@ -1794,7 +1816,7 @@ int hmd_remove_tree(const char *parent_path,
         pthread_t threads[8];
         int spawned = 0;
         for (int i = 0; i < max_threads - 1; i++) {
-            if (pthread_create(&threads[spawned], NULL, remove_worker, st) == 0) spawned++;
+            if (start_worker(&threads[spawned], remove_worker, st) == 0) spawned++;
         }
         remove_worker(st);
         for (int i = 0; i < spawned; i++) pthread_join(threads[i], NULL);
