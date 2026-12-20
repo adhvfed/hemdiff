@@ -72,6 +72,8 @@ final class AppModel: ObservableObject {
     private let worktreeInspector: WorktreeInspector
     private let openApps: @MainActor () -> Set<String>
     private var isStopRequested = false
+    /// Set by Stop. The delete reads it from its own threads.
+    private var cleanupStop = CancelFlag()
     private let homeDirectory: URL
     private let defaults: UserDefaults
 
@@ -490,13 +492,14 @@ final class AppModel: ObservableObject {
         let proofs = untrackedProofs
         let minimumAge: TimeInterval? = plan.minimumAge > 0 ? plan.minimumAge : nil
         let queue = plan.queue { service.startsWithoutGit($0, untracked: proofs) }
+        let stop = CancelFlag()
         await runCleanup(
             of: queue, shownAsWorking: queue, worktrees: [],
-            expectedCount: queue.count, expectedBytes: plan.expectedBytes, clickedAt: clickedAt
+            expectedCount: queue.count, expectedBytes: plan.expectedBytes, clickedAt: clickedAt, stop: stop
         ) { progress in
             service.deleteNow(
                 queue, untracked: proofs, minimumAge: minimumAge,
-                progress: progress, cancelled: { Task.isCancelled })
+                progress: progress, cancelled: { stop.isCancelled })
         }
     }
 
@@ -529,10 +532,11 @@ final class AppModel: ObservableObject {
     ) async {
         let service = cleanup
         let proofs = untrackedProofs
+        let stop = CancelFlag()
         var deleteFolders: (@Sendable (CleanupProgress) -> ReclaimResult)?
         if !artifacts.isEmpty {
             deleteFolders = { progress in
-                service.deleteNow(artifacts, untracked: proofs, progress: progress, cancelled: { Task.isCancelled })
+                service.deleteNow(artifacts, untracked: proofs, progress: progress, cancelled: { stop.isCancelled })
             }
         }
         await runCleanup(
@@ -541,6 +545,7 @@ final class AppModel: ObservableObject {
             expectedBytes: artifacts.reduce(0) { $0 + $1.allocatedBytes }
                 + confirmedWorktrees.reduce(0) { $0 + $1.allocatedBytes },
             clickedAt: clickedAt,
+            stop: stop,
             deleteFolders: deleteFolders)
     }
 
@@ -550,6 +555,9 @@ final class AppModel: ObservableObject {
     ///
     /// The delete starts at once. A running scan is told to stop and is not waited for,
     /// because its result is thrown away anyway.
+    ///
+    /// `deleteFolders` must stop when `stop` is set. The delete works on threads of its own,
+    /// and those cannot see that a Swift task was cancelled.
     private func runCleanup(
         of artifacts: [Artifact],
         shownAsWorking working: [Artifact],
@@ -557,6 +565,7 @@ final class AppModel: ObservableObject {
         expectedCount: Int,
         expectedBytes: Int64,
         clickedAt: TimeInterval?,
+        stop: CancelFlag,
         deleteFolders: (@Sendable (CleanupProgress) -> ReclaimResult)?
     ) async {
         guard !isCleanupBlocked else {
@@ -574,6 +583,7 @@ final class AppModel: ObservableObject {
         current.freeBytesBefore = volume?.availableBytes
         run = current
         isStopRequested = false
+        cleanupStop = stop
         if isScanning {
             owesScan = true
             cancelScan()
@@ -608,7 +618,7 @@ final class AppModel: ObservableObject {
                     modifiedAt: written, worktreeName: artifact.worktreeName,
                     fileIdentity: artifact.fileIdentity)
             }
-            current.wasStopped = cleanupWorker?.isCancelled ?? false
+            current.wasStopped = stop.isCancelled
             cleanupWorker = nil
             removeFromSnapshot(result.reclaimedIDs)
             reclaimingArtifactIDs.subtract(workingIDs)
@@ -710,6 +720,7 @@ final class AppModel: ObservableObject {
     /// that Git is already removing is removed to the end. What is gone stays gone.
     func stopCleanup() {
         isStopRequested = true
+        cleanupStop.cancel()
         cleanupWorker?.cancel()
     }
 

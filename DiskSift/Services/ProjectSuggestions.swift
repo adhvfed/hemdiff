@@ -44,7 +44,7 @@ struct ProjectSuggestions: Sendable {
     /// Independent sources publish into one stream. Cancellation reaches both the
     /// directory walk and mdfind; all results delivered before stopping are retained.
     func find(onUpdate: @escaping @Sendable (ProjectSuggestionResult) async -> Void = { _ in }) async -> ProjectSuggestionResult {
-        let cancelFlag = ScanCancelFlag()
+        let cancelFlag = CancelFlag()
         if Task.isCancelled { cancelFlag.cancel() }
         let isCancelled: @Sendable () -> Bool = { cancelFlag.isCancelled || Task.isCancelled }
         let (stream, continuation) = AsyncStream<ProjectSearchEvent>.makeStream()

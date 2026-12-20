@@ -2,8 +2,10 @@ import Darwin
 import Foundation
 import HemdiffCore
 
-/// Thread-safe cancellation flag visible across Swift tasks, GCD workers, and C directory walkers.
-final class ScanCancelFlag: @unchecked Sendable {
+/// A cancel request that every thread can read: Swift tasks, GCD workers and the threads
+/// of the C directory walkers. `Task.isCancelled` is only true inside the cancelled task,
+/// so work that runs on threads of its own needs this.
+final class CancelFlag: @unchecked Sendable {
     private let lock = NSLock()
     private var cancelled = false
 
@@ -51,7 +53,7 @@ struct ArtifactScanner: Sendable {
         progress: @escaping @Sendable (ScanProgress) -> Void = { _ in },
         onArtifactsUpdated: (@Sendable ([Artifact], [ScannedCategory]) -> Void)? = nil
     ) async throws -> DiskSnapshot {
-        let cancelFlag = ScanCancelFlag()
+        let cancelFlag = CancelFlag()
         if Task.isCancelled { cancelFlag.cancel() }
         let locator = self.locator
         let indexDirectory = self.indexDirectory
@@ -82,7 +84,7 @@ struct ArtifactScanner: Sendable {
         indexDirectory: URL,
         folderOpenCheck: FolderOpenCheck,
         configuration: ScanConfiguration,
-        cancelFlag: ScanCancelFlag,
+        cancelFlag: CancelFlag,
         progress: @escaping @Sendable (ScanProgress) -> Void,
         onArtifactsUpdated: (@Sendable ([Artifact], [ScannedCategory]) -> Void)?
     ) throws -> DiskSnapshot {
