@@ -329,6 +329,19 @@ final class AgentServiceTests: XCTestCase {
     XCTAssertFalse(state.exists(plan.id + ".plan.plist"))
     XCTAssertEqual(result.plannedArtifactIDs, plan.candidates.map(\.id))
   }
+  func testOpeningTheStateRemovesTemporaryFilesOlderThanAnHour() throws {
+    let f = try Fixture()
+    defer { f.cleanup() }
+    let abandoned = f.state.appendingPathComponent(".write-1-1")
+    let recent = f.state.appendingPathComponent(".write-1-2")
+    try Data(repeating: 1, count: 4096).write(to: abandoned)
+    try Data(repeating: 1, count: 4096).write(to: recent)
+    try FileManager.default.setAttributes(
+      [.modificationDate: Date().addingTimeInterval(-7200)], ofItemAtPath: abandoned.path)
+    _ = try AgentState(url: f.state)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: abandoned.path))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: recent.path))
+  }
   func testConcurrentOperationRefused() throws {
     let f = try Fixture()
     defer { f.cleanup() }

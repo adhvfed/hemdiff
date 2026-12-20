@@ -26,12 +26,25 @@ final class AgentState {
     }
     directory = DirectoryDescriptor(ownedFD: fd)
     try locked {
+      removeAbandonedWrites()
       if !exists("configuration.json") {
         try write(
           AgentConfiguration(hostID: UUID().uuidString, machineBinding: try Self.machineBinding()),
           to: "configuration.json")
       }
       _ = try configuration()
+    }
+  }
+  /// `hmd_write` writes to `.write-<pid>-<nonce>` and renames it. A process killed in between
+  /// leaves that file behind. One that nobody wrote to for an hour is no write in progress.
+  private func removeAbandonedWrites() {
+    guard let names = try? directory.names() else { return }
+    let hourAgo = Date().addingTimeInterval(-3600).timeIntervalSince1970
+    for name in names where name.hasPrefix(".write-") {
+      guard let node = try? directory.statIfPresent(name), node.regular,
+        Double(node.mtimeSeconds) < hourAgo
+      else { continue }
+      _ = name.withCString { hmd_unlink(directory.fd, $0, 0) }
     }
   }
   private static func machineBinding() throws -> String {
