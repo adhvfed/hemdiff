@@ -149,6 +149,12 @@ or that is about to start a large build.
 Do not delete build folders with `rm -rf`. Another agent may be building in
 them, and its build then fails in ways that are hard to trace.
 
+`reclaim_space` works on a disk with no free bytes. When there is no space to
+store the plan of a folder, it checks and deletes the folder without a stored
+plan, and the report holds the result. After that folder is gone, the next ones
+store their plans again. `prepare_cleanup` cannot work without a stored plan, so
+on a full disk it refuses and points to `reclaim_space`.
+
 The same steps on the command line:
 
 ```sh
@@ -168,6 +174,10 @@ the 30-second quiet interval. The report gives it as `olderThan`. The last write
 of a folder is the newest change time or modification time of any entry inside
 it, at any depth. The inventory shows the same date as `modifiedAt`.
 
+When the app or another agent is deleting, `reclaim` refuses at once, before it
+scans. It checks again before each folder, and skips the folder with that reason.
+A dry run deletes nothing, so it runs anyway.
+
 `reclaim` scans once and sorts the folders oldest first. The scan measures only
 folders of a permitted kind that match `kinds`, inside `under`, and walks no
 folder that cannot hold one. `under` matches whole path parts, so
@@ -177,7 +187,8 @@ grant, layout, Git-tracked files, open files, the write check across the whole
 tree, nested repositories, the cleanup lock, the journal and the receipt. When a
 folder fails a check, the report lists it in `skipped` with the reason, and the
 next folder is tried. The open-files check runs once per folder, and the plan
-and the deletion reuse its answer for up to 10 seconds.
+and the deletion reuse its answer for up to 10 seconds. A plan with one folder,
+as `reclaim` makes them, is checked once right before the delete.
 
 With `until_free_bytes`, it stops before the next folder when the disk has that
 much free space. It also stops when the free space at the start plus the

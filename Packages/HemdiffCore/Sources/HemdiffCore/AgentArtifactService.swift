@@ -21,6 +21,9 @@ public final class AgentArtifactService {
   /// The time that ages of writes are measured against. Tests move it forward, because a
   /// file's change time cannot be set into the past.
   var clock: () -> Date = { Date() }
+  /// The folder of the lock that the app and every agent hold while they delete. Tests use
+  /// their own.
+  var cleanupLockDirectory = CleanupExecutionLock.defaultDirectory
   public init(
     stateDirectory: URL,
     activityChecker: any ArtifactActivityChecking = HostArtifactActivityChecker(),
@@ -231,22 +234,33 @@ public final class AgentArtifactService {
   public func prepare(candidateIDs: [String], cancelled: () -> Bool = { false }) throws
     -> CleanupPlan
   {
-    try prepare(
+    let prepared = try prepare(
       candidateIDs: candidateIDs, requestedAge: 0, activity: activity, cancelled: cancelled)
+    guard prepared.stored else {
+      throw AgentServiceError.refused(
+        "Since the disk is full, Hemdiff cannot store the plan. hemdiff reclaim, or the "
+          + "reclaim_space tool over MCP, deletes build output without a stored plan.")
+    }
+    return prepared.record.plan
   }
   /// Prepares a plan whose write check uses the largest of `requestedAge`, the service's quiet
-  /// interval and the owner's minimum age.
+  /// interval and the owner's minimum age. `stored` is false when the disk was too full to
+  /// store the plan. Every other failure to store it throws.
   func prepare(
     candidateIDs: [String], requestedAge: TimeInterval, activity: any ArtifactActivityChecking,
     cancelled: () -> Bool
-  ) throws -> CleanupPlan {
+  ) throws -> (record: StoredCleanupPlan, stored: Bool) {
     try state.locked {
       let (plan, snapshots) = try inspectForPlan(
         candidateIDs: candidateIDs, requestedAge: requestedAge, activity: activity,
         cancelled: cancelled)
-      try state.write(
-        StoredCleanupPlan(plan: plan, snapshots: snapshots), to: plan.id + ".plan.plist")
-      return plan
+      let record = StoredCleanupPlan(plan: plan, snapshots: snapshots)
+      do {
+        try state.write(record, to: plan.id + ".plan.plist")
+      } catch is StateDiskFullError {
+        return (record, false)
+      }
+      return (record, true)
     }
   }
   /// Runs every check of `prepare` and returns the plan without storing it.
@@ -309,7 +323,7 @@ public final class AgentArtifactService {
     cancelled: () -> Bool
   ) throws -> CleanupReceipt {
     try state.validateID(planID)
-    return try CleanupExecutionLock.withLock {
+    return try CleanupExecutionLock.withLock(at: cleanupLockDirectory) {
       try state.locked {
         let config = try state.configuration()
         guard expectedHostID == config.hostID else {
@@ -318,71 +332,115 @@ public final class AgentArtifactService {
         if state.exists(planID + ".receipt.json") {
           return try state.read(planID + ".receipt.json")
         }
-        let stored: StoredCleanupPlan = try state.read(planID + ".plan.plist")
-        let plan = stored.plan
-        guard plan.hostID == config.hostID, plan.id == planID else {
+        let record: StoredCleanupPlan = try state.read(planID + ".plan.plist")
+        guard record.plan.hostID == config.hostID, record.plan.id == planID else {
           throw AgentServiceError.refused("Plan identity mismatch")
         }
         if state.exists(planID + ".started.json") {
-          return try state.recoverInterruptedPlan(plan)
+          return try state.recoverInterruptedPlan(record.plan)
         }
-        guard plan.expiresAt > Date() else {
-          throw AgentServiceError.refused("Cleanup plan expired")
+        return try delete(
+          record, configuration: config, planIsStored: true, activity: activity,
+          cancelled: cancelled)
+      }
+    }
+  }
+  /// Deletes the folders of a plan that the disk was too full to store, with every check of
+  /// `execute`. Only `reclaim` calls it.
+  func executeUnstored(
+    _ record: StoredCleanupPlan, activity: any ArtifactActivityChecking, cancelled: () -> Bool
+  ) throws -> CleanupReceipt {
+    try CleanupExecutionLock.withLock(at: cleanupLockDirectory) {
+      try state.locked {
+        let config = try state.configuration()
+        guard record.plan.hostID == config.hostID else {
+          throw AgentServiceError.refused("Plan belongs to another host")
         }
-        func revalidate(_ candidate: ArtifactCandidate) throws -> ArtifactStamp {
-          if cancelled() { throw CancellationError() }
-          try authorize(candidate, configuration: config)
-          try ArtifactReclaimer().validate(candidate.artifact)
-          try HostCommand.refuseTracked(candidate.artifact, cancelled: cancelled)
-          try checkActivity(candidate.artifact, activity: activity, cancelled: cancelled)
-          guard let stamp = stored.snapshots[candidate.id] else {
-            throw AgentServiceError.refused("Plan has no snapshot")
-          }
-          let requiredAge = max(quietInterval, plan.quietInterval, config.minimumAge ?? 0)
-          let current = try ArtifactFilesystem.snapshot(
-            candidate.artifact, quietInterval: requiredAge, now: clock(),
-            cancelled: cancelled,
-            recentWriteRefusal: recentWriteRefusal(
-              requiredAge: requiredAge, minimumAge: config.minimumAge))
-          guard current.matches(stamp) else {
-            throw AgentServiceError.refused("Artifact or project evidence changed since planning")
-          }
-          return stamp
+        return try delete(
+          record, configuration: config, planIsStored: false, activity: activity,
+          cancelled: cancelled)
+      }
+    }
+  }
+  /// Checks every folder of the plan again, then deletes them one by one and records the
+  /// receipt. The caller holds the cleanup lock and the state lock.
+  ///
+  /// When the plan is not stored, the disk was full. No start journal is written then,
+  /// because only a stored plan can be recovered from one. The receipt is written if there
+  /// is space again, and the delete counts without it.
+  private func delete(
+    _ record: StoredCleanupPlan, configuration config: AgentConfiguration, planIsStored: Bool,
+    activity: any ArtifactActivityChecking, cancelled: () -> Bool
+  ) throws -> CleanupReceipt {
+    let plan = record.plan
+    let planID = plan.id
+    guard plan.expiresAt > Date() else {
+      throw AgentServiceError.refused("Cleanup plan expired")
+    }
+    func revalidate(_ candidate: ArtifactCandidate) throws -> ArtifactStamp {
+      if cancelled() { throw CancellationError() }
+      try authorize(candidate, configuration: config)
+      try ArtifactReclaimer().validate(candidate.artifact)
+      try HostCommand.refuseTracked(candidate.artifact, cancelled: cancelled)
+      try checkActivity(candidate.artifact, activity: activity, cancelled: cancelled)
+      guard let stamp = record.snapshots[candidate.id] else {
+        throw AgentServiceError.refused("Plan has no snapshot")
+      }
+      let requiredAge = max(quietInterval, plan.quietInterval, config.minimumAge ?? 0)
+      let current = try ArtifactFilesystem.snapshot(
+        candidate.artifact, quietInterval: requiredAge, now: clock(),
+        cancelled: cancelled,
+        recentWriteRefusal: recentWriteRefusal(
+          requiredAge: requiredAge, minimumAge: config.minimumAge))
+      guard current.matches(stamp) else {
+        throw AgentServiceError.refused("Artifact or project evidence changed since planning")
+      }
+      return stamp
+    }
+    var checked: [String: ArtifactStamp] = [:]
+    for candidate in plan.candidates { checked[candidate.id] = try revalidate(candidate) }
+    guard plan.expiresAt > Date() else {
+      throw AgentServiceError.refused("Cleanup plan expired during inspection")
+    }
+    if planIsStored {
+      try state.write(["planID": planID, "hostID": config.hostID], to: planID + ".started.json")
+    }
+    var removed: [String] = []
+    var failures: [String: String] = [:]
+    var bytes: Int64 = 0
+    for candidate in plan.candidates {
+      do {
+        if cancelled() { throw CancellationError() }
+        // With several folders, deleting the ones before this one takes time, so it is checked
+        // again. A single folder was checked a moment ago.
+        let stamp: ArtifactStamp
+        if plan.candidates.count == 1, let first = checked[candidate.id] {
+          stamp = first
+        } else {
+          stamp = try revalidate(candidate)
         }
-        for candidate in plan.candidates { _ = try revalidate(candidate) }
         guard plan.expiresAt > Date() else {
           throw AgentServiceError.refused("Cleanup plan expired during inspection")
         }
-        try state.write(["planID": planID, "hostID": config.hostID], to: planID + ".started.json")
-        var removed: [String] = []
-        var failures: [String: String] = [:]
-        var bytes: Int64 = 0
-        for candidate in plan.candidates {
-          do {
-            if cancelled() { throw CancellationError() }
-            let stamp = try revalidate(candidate)
-            guard plan.expiresAt > Date() else {
-              throw AgentServiceError.refused("Cleanup plan expired during inspection")
-            }
-            _ = try ArtifactFilesystem.remove(
-              candidate.artifact, stamp: stamp, cancelled: cancelled)
-            removed.append(candidate.id)
-            bytes += candidate.artifact.allocatedBytes
-          } catch {
-            failures[candidate.id] = "Cleanup may be partial: " + error.localizedDescription
-            break
-          }
-        }
-        let receipt = CleanupReceipt(
-          planID: planID, hostID: config.hostID, finishedAt: Date(),
-          outcome: failures.isEmpty ? .completed : .partial,
-          plannedArtifactIDs: plan.candidates.map(\.id), removedArtifactIDs: removed,
-          estimatedRemovedBytes: bytes, failures: failures, accountingComplete: failures.isEmpty)
-        try state.write(receipt, to: planID + ".receipt.json")
-        try? state.discardManifest(planID)
-        return receipt
+        _ = try ArtifactFilesystem.remove(
+          candidate.artifact, stamp: stamp, cancelled: cancelled)
+        removed.append(candidate.id)
+        bytes += candidate.artifact.allocatedBytes
+      } catch {
+        failures[candidate.id] = "Cleanup may be partial: " + error.localizedDescription
+        break
       }
     }
+    let receipt = CleanupReceipt(
+      planID: planID, hostID: config.hostID, finishedAt: Date(),
+      outcome: failures.isEmpty ? .completed : .partial,
+      plannedArtifactIDs: plan.candidates.map(\.id), removedArtifactIDs: removed,
+      estimatedRemovedBytes: bytes, failures: failures, accountingComplete: failures.isEmpty)
+    do {
+      try state.write(receipt, to: planID + ".receipt.json")
+    } catch is StateDiskFullError where !planIsStored {}
+    try? state.discardManifest(planID)
+    return receipt
   }
   public func receipt(planID: String) throws -> CleanupReceipt {
     try state.validateID(planID)

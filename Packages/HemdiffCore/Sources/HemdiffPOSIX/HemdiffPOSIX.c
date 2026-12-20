@@ -237,14 +237,32 @@ int hmd_write(int directory, const char *name, const void *data, size_t length) 
     while (written < length) {
         ssize_t count = write(fd, (const char *)data + written, length - written);
         if (count < 0 && errno == EINTR) continue;
-        if (count <= 0) { close(fd); unlinkat(directory, temporary, 0); return -1; }
+        if (count <= 0) {
+            // A write of 0 bytes has no errno. The disk is full then.
+            int error = count == 0 ? ENOSPC : errno;
+            close(fd);
+            unlinkat(directory, temporary, 0);
+            errno = error;
+            return -1;
+        }
         written += count;
     }
     int result = fsync(fd);
+    int error = result ? errno : 0;
     close(fd);
-    if (!result) result = renameat(directory, temporary, directory, name);
-    if (!result) result = fsync(directory);
-    if (result) unlinkat(directory, temporary, 0);
+    if (!result) {
+        result = renameat(directory, temporary, directory, name);
+        if (result) error = errno;
+    }
+    if (!result) {
+        result = fsync(directory);
+        if (result) error = errno;
+    }
+    if (result) {
+        unlinkat(directory, temporary, 0);
+        // The caller tells a full disk from other failures by this errno.
+        errno = error;
+    }
     return result;
 }
 

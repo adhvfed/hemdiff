@@ -11,9 +11,17 @@ struct AgentConfiguration: Codable {
   /// not set one. Configuration files written before this field existed have no value here.
   var minimumAge: TimeInterval? = nil
 }
+/// A state file could not be written because the disk, or the user's disk quota, is full.
+struct StateDiskFullError: LocalizedError {
+  var errorDescription: String? { "Cannot durably persist state record: the disk is full" }
+}
+
 final class AgentState {
   let url: URL
   let directory: DirectoryDescriptor
+  /// Writes one state file through a temporary file and a rename. Returns 0, or the errno of
+  /// the step that failed. Tests replace it to make writes fail like on a full disk.
+  var storeRecord: (_ name: String, _ data: Data) -> Int32
   init(url: URL) throws {
     guard !PathSafety.hasSymbolicLink(in: url) else {
       throw AgentServiceError.refused("State directory cannot contain symbolic links")
@@ -24,7 +32,14 @@ final class AgentState {
     guard fd >= 0 else {
       throw AgentServiceError.refused("State must be an owned private directory with mode 0700")
     }
-    directory = DirectoryDescriptor(ownedFD: fd)
+    let directory = DirectoryDescriptor(ownedFD: fd)
+    self.directory = directory
+    storeRecord = { name, data in
+      let result = data.withUnsafeBytes { bytes in
+        name.withCString { hmd_write(directory.fd, $0, bytes.baseAddress, data.count) }
+      }
+      return result == 0 ? 0 : errno
+    }
     removeAbandonedWrites()
     try createConfigurationIfMissing()
     _ = try configuration()
@@ -132,11 +147,11 @@ final class AgentState {
           "Pending plan storage is full; execute existing plans or let them expire")
       }
     }
-    guard
-      data.withUnsafeBytes({ bytes in
-        name.withCString { hmd_write(directory.fd, $0, bytes.baseAddress, data.count) }
-      }) == 0
-    else { throw AgentServiceError.refused("Cannot durably persist state record") }
+    let failure = storeRecord(name, data)
+    if failure == ENOSPC || failure == EDQUOT { throw StateDiskFullError() }
+    guard failure == 0 else {
+      throw AgentServiceError.refused("Cannot durably persist state record")
+    }
   }
   // Receipts remain small and durable; descendant manifests are disposable after completion.
   func discardManifest(_ planID: String) throws {
@@ -178,7 +193,8 @@ final class AgentState {
       let stored: StoredCleanupPlan = try read(name)
       guard stored.plan.id == id else { throw AgentServiceError.refused("Plan identity mismatch") }
       if exists(id + ".started.json") {
-        _ = try recoverInterruptedPlan(stored.plan)
+        // On a full disk the plan and its journal stay, and a later call records the receipt.
+        do { _ = try recoverInterruptedPlan(stored.plan) } catch is StateDiskFullError {}
       } else if stored.plan.expiresAt <= now {
         try discardManifest(id)
       }

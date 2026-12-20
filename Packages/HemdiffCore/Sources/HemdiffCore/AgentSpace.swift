@@ -203,6 +203,9 @@ extension AgentArtifactService {
   /// Deletes permitted build output that nothing wrote to for `request.olderThan` seconds,
   /// oldest first. Each folder goes through every check of `prepare` and `execute`, one plan per
   /// folder. A refused folder is reported in `skipped`, and the next folder is tried.
+  ///
+  /// On a full disk the plan of a folder cannot be stored. The folder is then checked and
+  /// deleted from the plan in memory, because deleting is the way out of a full disk.
   public func reclaim(_ request: ReclaimRequest, cancelled: () -> Bool = { false }) throws
     -> ReclaimReport
   {
@@ -216,6 +219,9 @@ extension AgentArtifactService {
     if let under, under.first != "/" {
       throw AgentServiceError.refused("The folder to clean inside must be an absolute path.")
     }
+    // The app holds the cleanup lock for its whole delete. Scanning and checking folders that
+    // cannot be deleted until then would only cost time.
+    if !request.dryRun { try refuseWhileAnotherCleanupRuns() }
     let config = try state.configuration()
     let age = max(request.olderThan, config.minimumAge ?? 0, quietInterval)
     let inventory = try inventory(
@@ -269,24 +275,29 @@ extension AgentArtifactService {
           }
           bytes = plan.estimatedBytes
         } else {
-          let plan = try prepare(
+          try refuseWhileAnotherCleanupRuns()
+          let prepared = try prepare(
             candidateIDs: [candidate.id], requestedAge: age, activity: activity,
             cancelled: cancelled)
+          let plan = prepared.record.plan
           let receipt: CleanupReceipt
-          do {
-            receipt = try execute(
-              planID: plan.id, expectedHostID: plan.hostID, activity: activity,
-              cancelled: cancelled)
-          } catch {
-            try? discardUnstartedPlan(plan.id)
-            throw error
+          if prepared.stored {
+            do {
+              receipt = try execute(
+                planID: plan.id, expectedHostID: plan.hostID, activity: activity,
+                cancelled: cancelled)
+            } catch {
+              try? discardUnstartedPlan(plan.id)
+              throw error
+            }
+          } else {
+            // The disk is too full to store the plan. Deleting is the way out of that.
+            receipt = try executeUnstored(prepared.record, activity: activity, cancelled: cancelled)
           }
           guard receipt.outcome == .completed else {
-            let reason = receipt.failures.values.sorted().joined(separator: " ")
-            skipped.append(
-              .init(
-                path: candidate.artifact.path,
-                reason: "\(reason) The receipt of plan \(plan.id) has the details."))
+            var reason = receipt.failures.values.sorted().joined(separator: " ")
+            if prepared.stored { reason += " The receipt of plan \(plan.id) has the details." }
+            skipped.append(.init(path: candidate.artifact.path, reason: reason))
             continue
           }
           bytes = receipt.estimatedRemovedBytes
@@ -305,6 +316,12 @@ extension AgentArtifactService {
     }
     if cancelled() { return try report(removed, skipped, .cancelled) }
     return try report(removed, skipped, try targetReached() ? .targetReached : .finished)
+  }
+
+  /// Takes the cleanup lock and lets it go at once. Throws while the app or another agent
+  /// holds it to delete.
+  private func refuseWhileAnotherCleanupRuns() throws {
+    try CleanupExecutionLock.withLock(at: cleanupLockDirectory) {}
   }
 
   /// Removes a stored plan that `execute` refused before it started deleting, so a long

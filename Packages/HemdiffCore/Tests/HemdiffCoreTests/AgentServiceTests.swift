@@ -16,6 +16,15 @@ private struct SlowActivity: ArtifactActivityChecking {
     return .init(state: .noDetectedActivity, detail: "Delayed fixture observation")
   }
 }
+private final class CountingActivity: ArtifactActivityChecking, @unchecked Sendable {
+  private let lock = NSLock()
+  private var calls = 0
+  var count: Int { lock.withLock { calls } }
+  func assess(project: URL, artifact: URL) throws -> ActivityAssessment {
+    lock.withLock { calls += 1 }
+    return .init(state: .noDetectedActivity, detail: "Fixture: no activity")
+  }
+}
 final class AgentServiceTests: XCTestCase {
   private struct Fixture {
     let base: URL, root: URL, project: URL, output: URL, state: URL
@@ -641,6 +650,30 @@ final class AgentServiceTests: XCTestCase {
       FileManager.default.fileExists(atPath: f.output.appendingPathComponent("chunk").path))
     XCTAssertTrue(
       FileManager.default.fileExists(atPath: modules.appendingPathComponent("alias").path))
+  }
+  func testAPlanWithOneFolderIsCheckedOnceBeforeTheDelete() throws {
+    let f = try Fixture()
+    defer { f.cleanup() }
+    try f.service.grant(rootID: f.rootID, kinds: [.nextBuild, .nodeModules])
+    let activity = CountingActivity()
+    let service = try AgentArtifactService(
+      stateDirectory: f.state, activityChecker: activity, quietInterval: 0)
+    let ids = try service.inventory().candidates.map(\.id)
+    let one = try service.prepare(candidateIDs: ids)
+    XCTAssertEqual(try service.execute(planID: one.id, expectedHostID: one.hostID).outcome, .completed)
+    XCTAssertEqual(activity.count, 2, "One check in prepare and one in execute")
+
+    // A plan with several folders checks all of them, then each again right before its delete.
+    try Data("{\"private\":true}".utf8).write(to: f.project.appendingPathComponent("package.json"))
+    for name in [".next", "node_modules"] {
+      let folder = f.project.appendingPathComponent(name)
+      try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+      try Data("output".utf8).write(to: folder.appendingPathComponent("file"))
+    }
+    let two = try service.prepare(candidateIDs: service.inventory().candidates.map(\.id))
+    XCTAssertEqual(two.candidates.count, 2)
+    XCTAssertEqual(try service.execute(planID: two.id, expectedHostID: two.hostID).outcome, .completed)
+    XCTAssertEqual(activity.count, 2 + 2 + 4)
   }
   func testBothSiblingArtifactsCanBeCleanedInOnePlan() throws {
     let f = try Fixture()

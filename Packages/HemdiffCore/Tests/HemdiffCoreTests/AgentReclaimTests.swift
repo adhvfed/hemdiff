@@ -391,6 +391,27 @@ final class AgentReclaimTests: XCTestCase {
     XCTAssertEqual(activity.count, 2)
   }
 
+  func testReclaimRefusesAtOnceWhileAnotherCleanupDeletes() throws {
+    let activity = CountingActivity()
+    let w = try Workspace(activity: activity)
+    defer { w.cleanup() }
+    w.service.cleanupLockDirectory = w.base.appendingPathComponent("coordination")
+    let output = try w.nextProject("a")
+    try w.service.grant(rootID: w.rootID, kinds: [.nextBuild])
+
+    try CleanupExecutionLock.withLock(at: w.service.cleanupLockDirectory) {
+      XCTAssertThrowsError(try w.service.reclaim(ReclaimRequest(olderThan: 30 * 60))) { error in
+        XCTAssertTrue(error.localizedDescription.contains("Another Hemdiff cleanup is running"))
+      }
+      XCTAssertEqual(activity.count, 0, "No folder was checked")
+      // A dry run deletes nothing, so it runs.
+      let dryRun = try w.service.reclaim(ReclaimRequest(olderThan: 30 * 60, dryRun: true))
+      XCTAssertEqual(dryRun.removed.count, 1)
+    }
+    XCTAssertTrue(FileManager.default.fileExists(atPath: output.path))
+    XCTAssertEqual(try w.service.reclaim(ReclaimRequest(olderThan: 30 * 60)).removed.count, 1)
+  }
+
   func testReclaimRefusesAnAgeBelowOneMinute() throws {
     let w = try Workspace()
     defer { w.cleanup() }
@@ -406,5 +427,83 @@ final class AgentReclaimTests: XCTestCase {
     XCTAssertEqual(report.stopReason, .cancelled)
     XCTAssertEqual(report.removed, [])
     XCTAssertTrue(FileManager.default.fileExists(atPath: output.path))
+  }
+  func testReclaimDeletesWhenTheDiskIsTooFullForAnyStateFile() throws {
+    let w = try Workspace()
+    defer { w.cleanup() }
+    let output = try w.nextProject("app")
+    try w.service.grant(rootID: w.rootID, kinds: [.nextBuild])
+    var attempted: [String] = []
+    w.service.state.storeRecord = { name, _ in
+      attempted.append(name)
+      return ENOSPC
+    }
+
+    let report = try w.service.reclaim(ReclaimRequest(olderThan: 30 * 60))
+    XCTAssertEqual(report.skipped, [])
+    XCTAssertEqual(report.removed.map(\.path), [PathSafety.physicalSystemPath(output).path])
+    XCTAssertGreaterThan(report.estimatedRemovedBytes, 0)
+    XCTAssertFalse(FileManager.default.fileExists(atPath: output.path))
+    // No start journal: without a stored plan nothing could recover from one.
+    XCTAssertEqual(
+      attempted.map { String($0.drop { $0 != "." }) }, [".plan.plist", ".receipt.json"])
+    XCTAssertTrue(try w.planFiles().isEmpty)
+  }
+
+  func testReclaimStoresThePlanOfTheNextFolderOnceTheDiskHasSpace() throws {
+    let w = try Workspace()
+    defer { w.cleanup() }
+    let first = try w.nextProject("a")
+    let second = try w.nextProject("b")
+    try w.written(second, ago: 60 * 60)
+    try w.service.grant(rootID: w.rootID, kinds: [.nextBuild])
+    let store = w.service.state.storeRecord
+    var plans: [(name: String, result: Int32)] = []
+    w.service.state.storeRecord = { name, data in
+      guard name.hasSuffix(".plan.plist") else { return store(name, data) }
+      let result = plans.isEmpty ? ENOSPC : store(name, data)
+      plans.append((name, result))
+      return result
+    }
+
+    let report = try w.service.reclaim(ReclaimRequest(olderThan: 30 * 60))
+    XCTAssertEqual(report.skipped, [])
+    XCTAssertEqual(report.removed.map(\.path), [first, second].map { PathSafety.physicalSystemPath($0).path })
+    XCTAssertEqual(plans.map(\.result), [ENOSPC, 0])
+    let journals = try FileManager.default.contentsOfDirectory(atPath: w.state.path)
+      .filter { $0.hasSuffix(".started.json") }
+    XCTAssertEqual(journals, [], "A delete leaves no start journal behind")
+    let storedID = try XCTUnwrap(plans.last?.name.replacingOccurrences(of: ".plan.plist", with: ""))
+    XCTAssertTrue(FileManager.default.fileExists(atPath: w.state.appendingPathComponent(storedID + ".receipt.json").path))
+    XCTAssertTrue(try w.planFiles().isEmpty)
+  }
+
+  func testReclaimSkipsAFolderWhenStoringThePlanFailsForAnotherReason() throws {
+    let w = try Workspace()
+    defer { w.cleanup() }
+    let output = try w.nextProject("app")
+    try w.service.grant(rootID: w.rootID, kinds: [.nextBuild])
+    w.service.state.storeRecord = { _, _ in EIO }
+
+    let report = try w.service.reclaim(ReclaimRequest(olderThan: 30 * 60))
+    XCTAssertEqual(report.removed, [])
+    XCTAssertEqual(report.skipped.map(\.reason), ["Cannot durably persist state record"])
+    XCTAssertTrue(FileManager.default.fileExists(atPath: output.path))
+  }
+
+  func testPrepareOnAFullDiskPointsToReclaim() throws {
+    let w = try Workspace()
+    defer { w.cleanup() }
+    try w.nextProject("app")
+    try w.service.grant(rootID: w.rootID, kinds: [.nextBuild])
+    let id = try XCTUnwrap(w.service.inventory().candidates.first?.id)
+    w.service.state.storeRecord = { _, _ in ENOSPC }
+
+    XCTAssertThrowsError(try w.service.prepare(candidateIDs: [id])) { error in
+      let message = error.localizedDescription
+      XCTAssertTrue(message.contains("disk is full"), message)
+      XCTAssertTrue(message.contains("hemdiff reclaim"), message)
+      XCTAssertTrue(message.contains("reclaim_space"), message)
+    }
   }
 }
