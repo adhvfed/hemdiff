@@ -432,11 +432,32 @@ public final class AgentArtifactService {
       artifact, quietInterval: 0, now: clock(), cancelled: cancelled)
     let measured = Artifact(
       kind: kind, path: output.path, projectPath: project.path,
-      allocatedBytes: stamp.nodes.values.reduce(Int64(0)) { $0.addingClamped($1.allocatedBytes) },
+      allocatedBytes: Self.freedBytes(Array(stamp.nodes.values)),
       createdAt: nil, modifiedAt: stamp.nodes.values.map(\.modified).max(), fileIdentity: identity)
     return ArtifactCandidate(
       id: measured.id, rootID: root.id, artifact: measured,
       evidence: stamp.markers.keys.sorted(), authorized: root.grantedKinds.contains(kind))
+  }
+
+  /// The bytes a delete of these nodes frees. A file with several names inside the folder
+  /// counts once. A file with a name outside the folder, like a package in a pnpm store,
+  /// stays on disk and counts zero.
+  static func freedBytes(_ nodes: [NodeStamp]) -> Int64 {
+    struct Inode: Hashable { let device: UInt64, inode: UInt64 }
+    var total: Int64 = 0
+    var names: [Inode: (node: NodeStamp, count: UInt32)] = [:]
+    for node in nodes {
+      // A folder's link count holds its subfolders, not other names.
+      if node.directory || node.links <= 1 {
+        total = total.addingClamped(node.allocatedBytes)
+      } else {
+        names[Inode(device: node.device, inode: node.inode), default: (node, 0)].count += 1
+      }
+    }
+    for (node, count) in names.values where count >= node.links {
+      total = total.addingClamped(node.allocatedBytes)
+    }
+    return total
   }
 
   private func authorize(_ candidate: ArtifactCandidate, configuration: AgentConfiguration) throws {

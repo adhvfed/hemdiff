@@ -284,6 +284,22 @@ final class AgentServiceTests: XCTestCase {
     XCTAssertEqual(
       result.candidates.map(\.artifact.path), [PathSafety.physicalSystemPath(f.output).path])
   }
+  func testPlanEstimateCountsAHardLinkedFileOnceAndNotWhenItLivesOutside() throws {
+    let f = try Fixture()
+    defer { f.cleanup() }
+    let size = 1_048_576
+    let store = f.base.appendingPathComponent("store")
+    try FileManager.default.createDirectory(at: store, withIntermediateDirectories: true)
+    try Data(repeating: 7, count: size).write(to: store.appendingPathComponent("package"))
+    try FileManager.default.linkItem(
+      at: store.appendingPathComponent("package"), to: f.output.appendingPathComponent("package"))
+    try Data(repeating: 8, count: size).write(to: f.output.appendingPathComponent("first"))
+    try FileManager.default.linkItem(
+      at: f.output.appendingPathComponent("first"), to: f.output.appendingPathComponent("second"))
+    let estimate = try f.plan().estimatedBytes
+    XCTAssertGreaterThanOrEqual(estimate, Int64(size))
+    XCTAssertLessThan(estimate, Int64(size) * 2)
+  }
   func testStateModesAndLinksAreRefused() throws {
     let f = try Fixture()
     defer { f.cleanup() }
