@@ -242,6 +242,10 @@ changing files. Keep active builds out of cleanup scope. Estimates describe remo
 allocation, not guaranteed new free space: shared blocks, hardlinks and open files
 can change the result. Partial receipts explicitly identify incomplete accounting.
 
+On macOS, the Git check matches the whole path of the build output without
+regard to letter case, from the top of the repository. On a case-insensitive
+volume, a file tracked as `apps/web/build/x` is inside the folder `Apps/web/build`.
+
 macOS Full Disk Access is per executable identity; granting it to the GUI does not
 automatically grant it to the CLI or an SSH process. Configure accessible project
 roots first. Stable Developer ID signing/notarization remains necessary for a

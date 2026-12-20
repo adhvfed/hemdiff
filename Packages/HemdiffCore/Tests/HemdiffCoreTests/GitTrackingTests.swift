@@ -111,6 +111,35 @@ final class GitTrackingTests: XCTestCase {
     }
   #endif
 
+  #if os(macOS)
+    func testTrackingCheckFindsAFileWhoseParentFolderDiffersInLetterCase() throws {
+      let root = try fixture()
+      defer { try? FileManager.default.removeItem(at: root) }
+      let project = root.appendingPathComponent("Apps/web")
+      let output = project.appendingPathComponent("build")
+      let keep = try file(output, "keep.sh")
+      try XCTSkipUnless(
+        FileManager.default.fileExists(atPath: root.appendingPathComponent("apps/WEB/build").path),
+        "The temporary volume is case-sensitive")
+      try Data("{}".utf8).write(to: project.appendingPathComponent("build.gradle"))
+      try git(root, ["init", "-q"])
+      try git(root, ["config", "core.ignorecase", "true"])
+      let blob = try HostCommand.run(["/usr/bin/git", "-C", root.path, "hash-object", "-w", keep.path])
+      let hash = String(decoding: blob.1, as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines)
+      // The index has the parent folders in lower case. On disk they are `Apps/web`.
+      try git(root, ["update-index", "--add", "--cacheinfo", "100644,\(hash),apps/web/build/keep.sh"])
+      let artifact = Artifact(
+        kind: .gradleBuild, path: output.path, projectPath: project.path, allocatedBytes: 0,
+        createdAt: nil, modifiedAt: nil, fileIdentity: try ArtifactFileIdentity.capture(at: output))
+      XCTAssertThrowsError(try HostCommand.refuseTracked(artifact))
+
+      // A file of another project whose name starts the same is not inside this folder.
+      try git(root, ["rm", "-q", "--cached", "apps/web/build/keep.sh"])
+      try git(root, ["update-index", "--add", "--cacheinfo", "100644,\(hash),apps/web/build2/keep.sh"])
+      XCTAssertNoThrow(try HostCommand.refuseTracked(artifact))
+    }
+  #endif
+
   func testTrackingCheckReadsTheFolderNameLiterally() throws {
     let root = try fixture()
     defer { try? FileManager.default.removeItem(at: root) }

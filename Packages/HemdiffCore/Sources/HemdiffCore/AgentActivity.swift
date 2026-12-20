@@ -61,23 +61,29 @@ struct HostCommand {
 
   static func refuseTracked(_ artifact: Artifact, cancelled: () -> Bool = { false }) throws {
     guard isInRepository(artifact) else { return }
-    // macOS volumes are commonly case-insensitive, so `Build/x` in the index is inside the
-    // folder `build` on disk. The folder name is never read as a wildcard.
+    func git(_ arguments: [String]) throws -> Data {
+      let result = try run(
+        [
+          "/usr/bin/git", "-c", "core.fsmonitor=false", "-c",
+          "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false", "-C", artifact.projectPath,
+        ] + arguments, cancelled: cancelled)
+      guard result.0 == 0 else {
+        throw AgentServiceError.refused("Git tracking status could not be established")
+      }
+      return result.1
+    }
+    // macOS volumes are commonly case-insensitive, so `Apps/Build/x` in the index is inside the
+    // folder `apps/build` on disk. Git compares the part of a path that comes from the current
+    // folder exactly, so the path starts at the top of the repository, where `icase` covers all
+    // of it. The folder name is never read as a wildcard.
     #if os(macOS)
-      let pathspec = ":(icase,literal)" + artifact.kind.folderName
+      var prefix = String(decoding: try git(["rev-parse", "--show-prefix"]), as: UTF8.self)
+      if prefix.hasSuffix("\n") { prefix.removeLast() }
+      let pathspec = ":(top,icase,literal)" + prefix + artifact.kind.folderName
     #else
       let pathspec = ":(literal)" + artifact.kind.folderName
     #endif
-    let result = try run(
-      [
-        "/usr/bin/git", "-c", "core.fsmonitor=false", "-c",
-        "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false", "-C", artifact.projectPath,
-        "ls-files", "-z", "--", pathspec,
-      ], cancelled: cancelled)
-    guard result.0 == 0 else {
-      throw AgentServiceError.refused("Git tracking status could not be established")
-    }
-    guard result.1.isEmpty else {
+    guard try git(["ls-files", "-z", "--", pathspec]).isEmpty else {
       throw AgentServiceError.refused("Build output contains Git-tracked files")
     }
   }
