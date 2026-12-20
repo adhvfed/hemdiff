@@ -190,13 +190,109 @@ final class CleanupRunTests: XCTestCase {
         let model = fixture.model(indexDirectory: blocked)
         model.addScanRoot(fixture.url.appendingPathComponent("project"))
 
-        model.startScan()
+        model.largeFilesOpened()
+        XCTAssertTrue(model.isScanning, "Large Files asks for the file index")
         try await waitUntilIdle(model)
 
         XCTAssertNil(model.errorMessage)
         XCTAssertTrue(model.snapshot.artifacts.contains { $0.path == artifact.path })
         XCTAssertNil(model.snapshot.content.indexPath)
         XCTAssertNotEqual(model.snapshot.finishedAt, .distantPast)
+
+        let finishedAt = model.snapshot.finishedAt
+        try await Task.sleep(for: .milliseconds(300))
+        XCTAssertFalse(model.isScanning, "A scan that could not write the index is not repeated")
+        XCTAssertEqual(model.snapshot.finishedAt, finishedAt)
+    }
+
+    /// A scan location with one file in it, which is what Large Files lists.
+    private func downloads(in fixture: ModelFixture) throws -> URL {
+        let root = fixture.url.appendingPathComponent("Downloads")
+        try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+        try Data(repeating: 1, count: 4096).write(to: root.appendingPathComponent("large.bin"))
+        return root
+    }
+
+    func testAScanWritesNoFileIndexWhileNobodyUsesLargeFiles() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let model = fixture.model(indexDirectory: fixture.url.appendingPathComponent("Indexes"))
+        model.addScanRoot(try downloads(in: fixture))
+
+        model.startScan()
+        try await waitUntilIdle(model)
+
+        XCTAssertNil(model.snapshot.content.indexPath)
+        XCTAssertEqual(model.snapshot.content.count, 1, "The totals and the largest files are still there")
+        let indexes = (try? FileManager.default.contentsOfDirectory(atPath: fixture.url.appendingPathComponent("Indexes").path)) ?? []
+        XCTAssertEqual(indexes, [])
+    }
+
+    func testOpeningLargeFilesStartsAScanThatWritesTheFileIndex() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let model = fixture.model(indexDirectory: fixture.url.appendingPathComponent("Indexes"))
+        model.addScanRoot(try downloads(in: fixture))
+        model.startScan()
+        try await waitUntilIdle(model)
+        XCTAssertNil(model.snapshot.content.indexPath)
+
+        model.largeFilesOpened()
+        XCTAssertTrue(model.isScanning)
+        try await waitUntilIdle(model)
+
+        let path = try XCTUnwrap(model.snapshot.content.indexPath)
+        XCTAssertEqual(try ContentIndex(path: path).page(kinds: [], search: "", order: .size, offset: 0).count, 1)
+        XCTAssertFalse(model.isScanning, "With the index on screen no further scan starts")
+    }
+
+    func testLargeFilesOpenedDuringAScanGetsItsFileIndexFromAScanAfterIt() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let model = fixture.model(indexDirectory: fixture.url.appendingPathComponent("Indexes"))
+        model.addScanRoot(try downloads(in: fixture))
+
+        model.startScan()
+        model.largeFilesOpened()
+        let deadline = Date().addingTimeInterval(60)
+        while (model.isScanning || model.snapshot.content.indexPath == nil) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertNotNil(model.snapshot.content.indexPath)
+    }
+
+    func testAStoppedScanIsNotStartedAgainForLargeFiles() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let model = fixture.model(locator: ProjectLocator(indexedPaths: { _ in
+            while !Task.isCancelled { Thread.sleep(forTimeInterval: 0.01) }
+            throw CancellationError()
+        }))
+        model.addScanRoot(try downloads(in: fixture))
+
+        model.largeFilesOpened()
+        XCTAssertTrue(model.isScanning)
+        model.cancelScan()
+        try await waitUntilIdle(model)
+        try await Task.sleep(for: .milliseconds(300))
+
+        XCTAssertFalse(model.isScanning)
+    }
+
+    func testAScanWritesTheFileIndexForHalfAnHourAfterLargeFilesWasClosed() {
+        let fixture = try! ModelFixture()
+        defer { fixture.remove() }
+        let model = fixture.model()
+        let closed = Date()
+        XCTAssertFalse(model.needsFileIndex(at: closed))
+
+        model.largeFilesOpened()
+        XCTAssertTrue(model.needsFileIndex(at: closed))
+        model.largeFilesClosed(at: closed)
+
+        XCTAssertTrue(model.needsFileIndex(at: closed.addingTimeInterval(60)))
+        XCTAssertFalse(model.needsFileIndex(at: closed.addingTimeInterval(AppModel.fileIndexLifetime + 1)))
     }
 
     /// Returns as soon as the scan is over. The limit is generous because a scan of a

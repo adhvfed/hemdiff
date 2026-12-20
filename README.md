@@ -141,6 +141,11 @@ size or date, tick files across pages, and press Command-Y to preview one.
 **Move to Trash** shows the exact list first. A file that fails to move is left
 alone. It is never deleted permanently as a fallback.
 
+The list of every file is written only for this view. When you open it, it shows
+the 100 largest files of each kind, and a scan writes the full list. A scan that
+runs while nobody uses the view writes no list, because the list can be hundreds
+of megabytes.
+
 **Trash** shows what emptying it would free. It can delete ticked items or empty
 the reviewed contents after a separate confirmation. macOS may ask for Full Disk
 Access before the app can read Trash.

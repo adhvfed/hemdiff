@@ -50,9 +50,14 @@ struct ArtifactScanner: Sendable {
 
     /// `priority` is the priority of every thread the scan uses. A scan that nobody waits
     /// for passes `.utility`, so it does not take the processor from a build.
+    ///
+    /// With `indexesFiles`, the scan also writes the file index: one row for every file
+    /// under the scan locations, which the Large Files screen pages through. Without it
+    /// the result still has the totals and the largest files of each kind.
     func scan(
         configuration: ScanConfiguration,
         priority: TaskPriority = .userInitiated,
+        indexesFiles: Bool = true,
         progress: @escaping @Sendable (ScanProgress) -> Void = { _ in },
         onArtifactsUpdated: (@Sendable ([Artifact], [ScannedCategory]) -> Void)? = nil
     ) async throws -> DiskSnapshot {
@@ -65,7 +70,7 @@ struct ArtifactScanner: Sendable {
         let work = Task.detached(priority: priority) {
             try Self.performScan(
                 locator: locator,
-                indexDirectory: indexDirectory,
+                indexDirectory: indexesFiles ? indexDirectory : nil,
                 folderOpenCheck: folderOpenCheck,
                 configuration: configuration,
                 cancelFlag: cancelFlag,
@@ -84,7 +89,7 @@ struct ArtifactScanner: Sendable {
 
     private static func performScan(
         locator: ProjectLocator,
-        indexDirectory: URL,
+        indexDirectory: URL?,
         folderOpenCheck: FolderOpenCheck,
         configuration: ScanConfiguration,
         cancelFlag: CancelFlag,
@@ -97,7 +102,8 @@ struct ArtifactScanner: Sendable {
         // The index is the first thing a scan writes. With a full disk it cannot be
         // created, and that is exactly when the scan is needed, so the scan continues
         // without one: build output is still found, and Files shows the largest files only.
-        let index = try? ContentIndex.temporary(in: indexDirectory)
+        // A scan that was not asked for the index has no folder for it.
+        let index = indexDirectory.flatMap { try? ContentIndex.temporary(in: $0) }
         var published = false
         defer { if !published { index?.discard() } }
 

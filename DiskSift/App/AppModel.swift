@@ -106,6 +106,10 @@ final class AppModel: ObservableObject {
     private var owedScan: TaskPriority?
     private var scanPriority = TaskPriority.userInitiated
     private var worktreesInspectedAt = Date.distantPast
+    private var largeFilesIsOpen = false
+    private var largeFilesClosedAt = Date.distantPast
+    /// The scan that runs, or the last one that ran, was asked for the file index.
+    private var scanIndexesFiles = false
 
     /// The age at which the window says the results are old.
     static let freshnessInterval: TimeInterval = 6 * 60 * 60
@@ -301,6 +305,8 @@ final class AppModel: ObservableObject {
         isScanning = true
         owedScan = nil
         scanPriority = priority
+        let indexesFiles = needsFileIndex()
+        scanIndexesFiles = indexesFiles
         scanProgress = ScanProgress(
             currentPath: "Finding projects…",
             entriesVisited: 0,
@@ -319,14 +325,17 @@ final class AppModel: ObservableObject {
         // A task that waits for a slower task lends it its own priority. This task waits
         // for the scan, so it runs at the priority of the scan.
         scanTask = Task(priority: priority) { [weak self] in
+            var finished = false
             defer {
                 self?.isScanning = false
                 self?.scanProgress = nil
+                if finished { self?.scanForFileIndexIfMissing() }
             }
             do {
                 let completed = try await scanner.scan(
                     configuration: configuration,
                     priority: priority,
+                    indexesFiles: indexesFiles,
                     progress: { progress in
                         progressRelay.send(progress)
                     },
@@ -335,6 +344,7 @@ final class AppModel: ObservableObject {
                     }
                 )
                 guard let self, !Task.isCancelled else { return }
+                finished = true
                 let previousIndex = self.snapshot.content.indexPath
                 self.snapshot = completed
                 self.contentRevision += 1
@@ -357,6 +367,43 @@ final class AppModel: ObservableObject {
                 self?.errorMessage = "Scan stopped: \(error.localizedDescription)"
             }
         }
+    }
+
+    // MARK: - The file index
+
+    /// How long after the Large Files screen was closed a scan still writes the file index.
+    static let fileIndexLifetime: TimeInterval = 30 * 60
+
+    /// The file index has one row for every file under the scan locations. The Large Files
+    /// screen pages through it. On a disk with many files it is hundreds of megabytes, and
+    /// every scan writes it again, so a scan writes it only for somebody who uses that
+    /// screen. Without the index the screen shows the largest files of each kind.
+    func needsFileIndex(at now: Date = Date()) -> Bool {
+        largeFilesIsOpen || now.timeIntervalSince(largeFilesClosedAt) < Self.fileIndexLifetime
+    }
+
+    /// Called when the Large Files screen opens. A scan that writes the file index starts
+    /// when the list on screen has none.
+    func largeFilesOpened() {
+        largeFilesIsOpen = true
+        // Opening the screen again is a new request, also after a scan that could not
+        // write the index.
+        if !isScanning { scanIndexesFiles = false }
+        scanForFileIndexIfMissing()
+    }
+
+    func largeFilesClosed(at now: Date = Date()) {
+        largeFilesIsOpen = false
+        largeFilesClosedAt = now
+    }
+
+    /// A scan that was asked for the index and ended without one could not write it,
+    /// which happens on a full disk. That scan is not repeated.
+    private func scanForFileIndexIfMissing() {
+        guard largeFilesIsOpen, snapshot.content.indexPath == nil, !scanIndexesFiles,
+              scansAutomatically, !scanRoots.isEmpty
+        else { return }
+        startScan()
     }
 
     func cancelScan() {

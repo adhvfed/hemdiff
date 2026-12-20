@@ -20,6 +20,12 @@ struct FilesView: View {
         GeometryReader { geometry in
             VStack(alignment: .leading, spacing: 18) {
                 if let error = review.error { StatusMessage(text: error, systemImage: "exclamationmark.triangle", tint: .orange) }
+                if inventory.count > 0, inventory.indexPath == nil {
+                    StatusMessage(
+                        text: "These are the \(ContentInventory.itemLimitPerKind) largest files of each kind. "
+                            + (model.isScanning ? "Hemdiff is listing every file now." : "Scan again to list every file."),
+                        systemImage: "list.bullet", tint: .secondary)
+                }
                 if inventory.count == 0 {
                     VStack(spacing: 4) {
                         ReviewEmptyState(
@@ -91,6 +97,8 @@ struct FilesView: View {
                 .keyboardShortcut("y", modifiers: .command).disabled(focusedItem == nil).hidden()
         }
         .onChange(of: review.checked.isEmpty) { _, empty in if empty { checkedOnly = false } }
+        .onAppear { model.largeFilesOpened() }
+        .onDisappear { model.largeFilesClosed() }
         .task { await model.upgradeClassification() }
         .task(id: queryKey) {
             if !review.search.isEmpty { try? await Task.sleep(for: .milliseconds(180)) }
