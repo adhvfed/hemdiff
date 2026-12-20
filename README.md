@@ -86,6 +86,24 @@ offered, because every folder in it is a Git checkout and Hemdiff keeps those.
 Some folders in `Library/Caches` are protected by macOS. When a cache folder
 does not open within two seconds, the scan skips it and goes on.
 
+### Leftovers in the temp folder
+
+A program that is killed can leave files in the temp folder. macOS removes temp
+files that nothing read for three days, so a program that leaves some on every
+run can fill the disk first. On a Mac, the `hemdiff` command line tool finds and
+deletes them:
+
+```sh
+hemdiff leftovers
+hemdiff leftovers reclaim --dry-run
+hemdiff leftovers reclaim
+```
+
+A file or folder counts as a leftover only when its name holds the process ID of
+its program and no process with that ID runs. Hemdiff knows the models that
+ONNX Runtime compiles for Core ML (`onnxruntime-….model.mlmodelc`). The app does
+not list leftovers.
+
 ### Git worktrees
 
 Hemdiff lists the linked worktrees of the repositories it finds, with their

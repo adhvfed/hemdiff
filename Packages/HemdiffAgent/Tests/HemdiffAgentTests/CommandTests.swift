@@ -22,6 +22,26 @@ final class CommandTests: XCTestCase {
       try Command(arguments: ["execute", "plan", "--host", "host"]).operation,
       .execute("plan", "host"))
   }
+  func testLeftoversCommand() throws {
+    XCTAssertEqual(
+      try Command(arguments: ["leftovers"]).operation, .leftovers(deleting: false, dryRun: false))
+    XCTAssertEqual(
+      try Command(arguments: ["leftovers", "reclaim"]).operation,
+      .leftovers(deleting: true, dryRun: false))
+    XCTAssertEqual(
+      try Command(arguments: ["leftovers", "reclaim", "--dry-run"]).operation,
+      .leftovers(deleting: true, dryRun: true))
+    XCTAssertEqual(
+      try Command(arguments: ["--state-directory", "/unused", "leftovers"]).operation,
+      .leftovers(deleting: false, dryRun: false))
+    for args in [
+      ["leftovers", "--dry-run"], ["leftovers", "delete"], ["leftovers", "reclaim", "--force"],
+      ["leftovers", "reclaim", "--dry-run", "--dry-run"], ["leftovers", "reclaim", "/tmp"],
+    ] {
+      XCTAssertThrowsError(try Command(arguments: args), "Accepted \(args)")
+    }
+    XCTAssertTrue(Command.help.contains("leftovers reclaim [--dry-run]"))
+  }
   func testRejectAmbiguousOrUnsupportedCommands() {
     for args in [
       ["--state-directory", "relative", "status"], ["status", "ignored"],

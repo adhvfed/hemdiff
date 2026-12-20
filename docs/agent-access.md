@@ -213,6 +213,42 @@ bytes, last write), `skipped` (path, reason), `estimatedRemovedBytes` and
 `stopReason`: `finished`, `targetReached` or `cancelled`. The command exits with
 0 when it ran, even when it skipped folders, and with 130 when it was cancelled.
 
+### Leftovers in the temp folder
+
+A program that is killed can leave files in the temp folder. macOS removes temp
+files that nothing read for three days, so a program that leaves some on every
+run can fill the disk first. When the disk filled up within hours and
+`reclaimable` shows little, look here.
+
+```sh
+hemdiff leftovers
+hemdiff leftovers reclaim [--dry-run]
+```
+
+Both work on a Mac and need no configured roots, because the temp folder belongs
+to no project. A file or folder is a leftover when all of this is true:
+
+- It sits directly in the temp folder of the user, `/var/folders/…/T`.
+- Its name has a known form with the process ID of its program in it.
+- No process with that ID runs.
+
+| Leftover | Name |
+| --- | --- |
+| ONNX Runtime models for Core ML | `onnxruntime-<UUID>-<process ID>-<time stamp>.model.mlmodel`, and the same with `.mlmodelc` or `.mlpackage` |
+
+The report lists each kind with its `items` and `allocatedBytes`. The totals are
+`deletableItems` and `deletableBytes`, and `inUseItems` counts the files whose
+program still runs. `folderBytes` is the size of the whole temp folder. When it
+is large and `deletableBytes` is small, a program leaves files of a kind Hemdiff
+does not know. After `reclaim`, `removal` holds `removedItems`,
+`removedBytes`, `inUseItems` and `failures`. With `--dry-run` nothing is deleted
+and `removal` holds what a delete would remove. The command exits with 2 when a
+leftover could not be removed.
+
+Right before each delete, the leftover must still be the file or folder that
+was listed, and its process must still be gone. A folder is deleted without
+following links, like build output.
+
 ## Remote machines over SSH
 
 Install and configure Hemdiff on the target machine first. Its roots, permissions,

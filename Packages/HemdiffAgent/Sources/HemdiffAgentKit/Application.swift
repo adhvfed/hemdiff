@@ -20,6 +20,11 @@ public enum Application {
       case .version:
         print("hemdiff \(Command.version)")
         return 0
+      case let .leftovers(deleting, dryRun):
+        // Leftovers are outside the configured roots, so this needs no state folder.
+        let report = try LeftoverReport.make(deleting: deleting, dryRun: dryRun)
+        try JSONOutput.write(report)
+        return (report.removal?.failures.isEmpty ?? true) ? 0 : 2
       default: break
       }
       let worker = ServiceWorker(

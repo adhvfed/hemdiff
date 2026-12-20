@@ -24,6 +24,9 @@ public struct Command: Sendable {
     case reclaimable(TimeInterval?)
     case reclaim(ReclaimRequest)
     case minimumAge(TimeInterval?)
+    /// The leftovers in the temp folder. With `deleting` they are deleted, and with
+    /// `dryRun` too the report says what a delete would remove.
+    case leftovers(deleting: Bool, dryRun: Bool)
   }
   public let stateDirectory: URL?
   public let operation: Operation
@@ -53,6 +56,8 @@ public struct Command: Sendable {
                                      for DURATION, oldest first
       policy minimum-age DURATION|none
                                      Keep agents away from build output written more recently
+      leftovers                      Files in the temp folder whose program has exited
+      leftovers reclaim [--dry-run]  Delete those files
       mcp                            MCP server on stdin/stdout
       --help | --version
 
@@ -65,6 +70,8 @@ public struct Command: Sendable {
     for isolated tests or local administration; never accept it from tool arguments.
     Build output must be idle and unchanged for at least 30 seconds before cleanup,
     or for the minimum age set with policy minimum-age when that is longer.
+    A leftover has the process ID of its program in its name. It is deleted only
+    when no process with that ID runs. Leftovers are found on a Mac only.
     """
   }
 
@@ -184,6 +191,17 @@ public struct Command: Sendable {
       }
     case "reclaim":
       operation = .reclaim(try Self.reclaimRequest(args.dropFirst(), kinds: kinds))
+    case "leftovers":
+      if args.count == 1 {
+        operation = .leftovers(deleting: false, dryRun: false)
+      } else if args == ["leftovers", "reclaim"] {
+        operation = .leftovers(deleting: true, dryRun: false)
+      } else if args == ["leftovers", "reclaim", "--dry-run"] {
+        operation = .leftovers(deleting: true, dryRun: true)
+      } else {
+        throw CommandError.invalid(
+          "hemdiff leftovers accepts reclaim, or reclaim --dry-run. Run hemdiff --help.")
+      }
     case "policy":
       guard args.count == 3, args[1] == "minimum-age" else { throw fail() }
       if args[2] == "none" {
