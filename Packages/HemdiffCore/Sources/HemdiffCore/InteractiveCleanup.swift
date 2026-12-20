@@ -248,11 +248,14 @@ public struct InteractiveCleanup: Sendable {
     var keptSpecialFiles = 0
     var leftChanged = 0
     var leftLocked = 0
+    // The bytes freed so far, also in a folder whose delete is stopped halfway.
+    let removal = progress?.removal ?? FastFilesystem.RemovalProgress()
     do {
       try CleanupExecutionLock.withLock(at: coordinationDirectory) {
         for artifact in artifacts {
           if cancelled() { throw CancellationError() }
           guard shouldDelete(artifact) else { continue }
+          let freedBefore = removal.removedBytes
           progress?.begin(artifact)
           if Self.isGone(artifact.path) {
             // Something else deleted the folder already, which is the result wanted.
@@ -272,16 +275,17 @@ public struct InteractiveCleanup: Sendable {
               artifact, quietInterval: 0, now: Date(), cancelled: cancelled,
               validatedKnownContainer: artifact.kind.isKnownContainerArtifact,
               allowingContentChanges: true, rootOnly: true)
-            let removal = try ArtifactFilesystem.removeActiveFast(
-              artifact, stamp: current, progress: progress?.removal, cancelled: cancelled)
-            bytes = bytes.addingClamped(removal.removedBytes)
-            keptRepositories += removal.keptRepositories
-            keptSpecialFiles += removal.keptSpecialFiles
-            leftChanged += removal.leftChanged
-            leftLocked += removal.leftLocked
+            let tree = try ArtifactFilesystem.removeActiveFast(
+              artifact, stamp: current, progress: removal, cancelled: cancelled)
+            bytes = bytes.addingClamped(tree.removedBytes)
+            keptRepositories += tree.keptRepositories
+            keptSpecialFiles += tree.keptSpecialFiles
+            leftChanged += tree.leftChanged
+            leftLocked += tree.leftLocked
             removed.insert(artifact.id)
             progress?.removed(artifact)
           } catch is CancellationError {
+            bytes = bytes.addingClamped(removal.removedBytes - freedBefore)
             throw CancellationError()
           } catch let inUse as RecentlyWritten {
             leftInUse[artifact.id] = inUse.writtenAt

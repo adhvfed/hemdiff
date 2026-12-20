@@ -398,6 +398,24 @@ final class InteractiveCleanupTests: XCTestCase {
     XCTAssertTrue(FileManager.default.fileExists(atPath: second.path))
   }
 
+  func testDeleteNowCountsTheBytesFreedInTheFolderItWasStoppedIn() throws {
+    let (home, first) = try fixture()
+    defer { try? FileManager.default.removeItem(at: home) }
+    let output = try nodeModules(in: first.projectURL)
+    for index in 0..<1_000 {
+      try Data(repeating: 1, count: 4096).write(
+        to: output.url.appendingPathComponent("file-\(index)"))
+    }
+    let service = InteractiveCleanup(
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+    let progress = CleanupProgress()
+    let result = service.deleteNow(
+      [output], progress: progress, cancelled: { progress.removedBytes > 0 })
+    XCTAssertTrue(FileManager.default.fileExists(atPath: output.path))
+    XCTAssertGreaterThan(progress.removedBytes, 0)
+    XCTAssertEqual(result.reclaimedBytes, progress.removedBytes)
+  }
+
   // MARK: Reusing an answer from Git
 
   private func git(_ arguments: String..., in project: URL) throws {
