@@ -23,3 +23,32 @@ final class InventoryPagesTests: XCTestCase {
     XCTAssertEqual(collected, errors)
   }
 }
+
+final class InventoryExpiryTests: XCTestCase {
+  func testAnExpiredInventoryIsFreed() async throws {
+    let pages = InventoryPages(lifetime: 0.05)
+    _ = try await pages.store(
+      ArtifactInventory(
+        hostID: "host", candidates: [], directoriesVisited: 1, errors: ["Skipped path"],
+        cancelled: false),
+      limit: 10)
+    try await Task.sleep(for: .milliseconds(300))
+    let held = await pages.holdsInventory
+    XCTAssertFalse(held)
+  }
+  func testAPageRequestAfterExpiryFreesTheInventory() async throws {
+    let pages = InventoryPages(lifetime: 0.05)
+    let first = try await pages.store(
+      ArtifactInventory(
+        hostID: "host", candidates: [], directoriesVisited: 1,
+        errors: ["First", "Second"], cancelled: false),
+      limit: 1)
+    try await Task.sleep(for: .milliseconds(100))
+    do {
+      _ = try await pages.page(cursor: first.nextCursor!, limit: 1)
+      XCTFail("Accepted an expired cursor")
+    } catch {}
+    let held = await pages.holdsInventory
+    XCTAssertFalse(held)
+  }
+}
