@@ -68,8 +68,9 @@ final class FileReviewModel: ObservableObject {
             // Until Git tracking is known, no row can be checked.
             isVerifyingProtection = true
             let result = await protectionCheck(items)
-            guard token == generation, !Task.isCancelled else { return }
+            guard token == generation else { return }
             isVerifyingProtection = false
+            guard !Task.isCancelled else { return }
             let statuses = result.filter { inspectionTokens[$0.key] == initialInspections[$0.key] }
             let visible = Set(items.map(\.path))
             protection = statuses.merging(protection.filter { (checked[$0.key] != nil || visible.contains($0.key)) && statuses[$0.key] == nil }) { new, _ in new }

@@ -70,6 +70,24 @@ extension FileReviewModelTests {
         XCTAssertFalse(review.focused.contains(removed.path))
     }
 
+    func testALoadThatIsCancelledDuringTheGitCheckDoesNotLeaveTheListBusy() async {
+        var builder = ContentInventoryBuilder()
+        builder.record(ContentItem(path: "/fixture/file", kind: .documents, allocatedBytes: 10, modifiedAt: nil, isPackage: false))
+        let inventory = builder.inventory
+        // A Git check that ends only when its task is cancelled, as when the screen closes.
+        let review = FileReviewModel(protectionCheck: { _ in
+            while !Task.isCancelled { try? await Task.sleep(for: .milliseconds(5)) }
+            return [:]
+        })
+
+        let load = Task { await review.load(inventory) }
+        while !review.isVerifyingProtection { try? await Task.sleep(for: .milliseconds(5)) }
+        load.cancel()
+        await load.value
+
+        XCTAssertFalse(review.isVerifyingProtection)
+    }
+
     func testTrackedAndUnknownItemsCannotBeChecked() async {
         var builder = ContentInventoryBuilder()
         for name in ["tracked", "unknown", "untracked"] {
