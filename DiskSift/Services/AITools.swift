@@ -217,20 +217,48 @@ struct AIToolSetup: Sendable {
     }
 
     /// A version manager puts the command in a folder that only the user's shell knows.
-    private static func askShell(for name: String) -> URL? {
-        let shell = Process()
-        shell.executableURL = URL(fileURLWithPath: "/bin/zsh")
-        shell.arguments = ["-lic", "whence -p \(name)"]
+    ///
+    /// The shell reads the user's startup files. They can be slow, and they can start
+    /// programs that stay and keep the shell's output open. So the answer is read only
+    /// until the shell exits, and a shell that runs longer than `timeLimit` is killed.
+    static func askShell(
+        for name: String, shell: URL = URL(fileURLWithPath: "/bin/zsh"), timeLimit: TimeInterval = 5
+    ) -> URL? {
+        let process = Process()
+        process.executableURL = shell
+        process.arguments = ["-lic", "whence -p \(name)"]
         let output = Pipe()
-        shell.standardOutput = output
-        shell.standardError = FileHandle.nullDevice
-        shell.standardInput = FileHandle.nullDevice
-        guard (try? shell.run()) != nil else { return nil }
-        let limit = DispatchWorkItem { if shell.isRunning { shell.terminate() } }
-        DispatchQueue.global(qos: .userInitiated).asyncAfter(deadline: .now() + 5, execute: limit)
-        let data = output.fileHandleForReading.readDataToEndOfFile()
-        shell.waitUntilExit()
-        limit.cancel()
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        process.standardInput = FileHandle.nullDevice
+        guard (try? process.run()) != nil else { return nil }
+
+        let reading = output.fileHandleForReading.fileDescriptor
+        _ = fcntl(reading, F_SETFL, fcntl(reading, F_GETFL) | O_NONBLOCK)
+        var data = Data()
+        /// Appends what the pipe holds now. A read never waits.
+        func readWhatIsThere() {
+            var chunk = [UInt8](repeating: 0, count: 16_384)
+            while data.count < 1_048_576 {
+                let count = read(reading, &chunk, chunk.count)
+                guard count > 0 else { return }
+                data.append(contentsOf: chunk[..<count])
+            }
+        }
+        let deadline = ProcessInfo.processInfo.systemUptime + timeLimit
+        while process.isRunning {
+            if ProcessInfo.processInfo.systemUptime >= deadline {
+                // An interactive shell ignores SIGTERM.
+                kill(process.processIdentifier, SIGKILL)
+                process.waitUntilExit()
+                return nil
+            }
+            var waiting = pollfd(fd: reading, events: Int16(POLLIN), revents: 0)
+            _ = poll(&waiting, 1, 50)
+            readWhatIsThere()
+        }
+        readWhatIsThere()
+
         let path = String(decoding: data, as: UTF8.self)
             .split(whereSeparator: \.isNewline).last.map(String.init) ?? ""
         return path.hasPrefix("/") && FileManager.default.isExecutableFile(atPath: path)

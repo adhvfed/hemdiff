@@ -146,6 +146,37 @@ final class AIToolSetupTests: XCTestCase {
         XCTAssertNil(AIToolSetup.codexCommand(in: "[mcp_servers.other]\ncommand = \"/bin/other\"\n"))
     }
 
+    /// A stand-in for the login shell: a script that Hemdiff starts the same way.
+    private func shell(_ body: String) throws -> URL {
+        let url = home.appendingPathComponent("shell-\(UUID().uuidString)")
+        try Data("#!/bin/sh\n\(body)\n".utf8).write(to: url)
+        try FileManager.default.setAttributes([.posixPermissions: 0o755], ofItemAtPath: url.path)
+        return url
+    }
+
+    func testTheShellIsNotWaitedForLongerThanItRunsWhenAProgramItStartedStays() throws {
+        // A startup file that starts a program which keeps the output open, as tmux or
+        // ssh-agent do, and then answers.
+        let shell = try shell("sleep 8 &\necho /bin/ls")
+        let started = Date()
+
+        let found = AIToolSetup.askShell(for: "ls", shell: shell)
+
+        XCTAssertEqual(found?.path, "/bin/ls")
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4)
+    }
+
+    func testAShellThatDoesNotAnswerInTimeIsStopped() throws {
+        // An interactive shell ignores the request to end.
+        let shell = try shell("trap '' TERM\nwhile :; do sleep 1; done")
+        let started = Date()
+
+        let found = AIToolSetup.askShell(for: "ls", shell: shell, timeLimit: 0.5)
+
+        XCTAssertNil(found)
+        XCTAssertLessThan(Date().timeIntervalSince(started), 4)
+    }
+
     func testAToolCommandThatFailsIsReportedWithItsReason() async throws {
         let calls = Calls()
         calls.status = 1
