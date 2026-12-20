@@ -40,11 +40,6 @@ struct ArtifactStamp: Codable, Equatable, Sendable {
   let nodes: [String: NodeStamp]
   let markers: [String: NodeStamp]
   let markerDigests: [String: String]
-  func matchesLocation(_ other: ArtifactStamp) -> Bool {
-    guard let root = nodes[""], let otherRoot = other.nodes[""] else { return false }
-    return project.sameIdentity(other.project) && root.sameIdentity(otherRoot)
-      && markers == other.markers && markerDigests == other.markerDigests
-  }
   func matches(_ other: ArtifactStamp) -> Bool {
     project.sameIdentity(other.project) && nodes == other.nodes && markers == other.markers
       && markerDigests == other.markerDigests
@@ -305,59 +300,6 @@ struct ArtifactFilesystem {
     }
     return (bytes, newest, evidence.sorted())
   }
-  /// Explicit interactive override: permit changing contents, but never follow links,
-  /// cross mounts, remove nested version control, or accept a replaced root.
-  static func removeActive(_ artifact: Artifact, stamp: ArtifactStamp, cancelled: () -> Bool) throws -> Int64 {
-    let parent = try DirectoryDescriptor(path: artifact.url.deletingLastPathComponent().path)
-    let name = artifact.url.lastPathComponent
-    let root = try DirectoryDescriptor(parent: parent, name: name)
-    guard let expected = stamp.nodes[""], try root.stat().sameIdentity(expected) else {
-      throw AgentServiceError.refused("Artifact replaced before deletion")
-    }
-    var removed: Int64 = 0
-    func walk(_ directory: DirectoryDescriptor, depth: Int) throws {
-      if cancelled() { throw CancellationError() }
-      guard depth <= maximumDepth else {
-        throw AgentServiceError.refused("Build output is nested too deeply to delete")
-      }
-      let names = try directory.names()
-      // Check the whole directory's names before touching any of its contents,
-      // so even entries sorting before .git stay intact in a nested repository.
-      guard !names.contains(where: { [".git", ".hg", ".svn"].contains($0.lowercased()) }) else {
-        throw AgentServiceError.refused("Nested version-control data cannot be cleaned")
-      }
-      for name in names {
-        if cancelled() { throw CancellationError() }
-        let entry = try directory.stat(name)
-        guard entry.mountID == expected.mountID,
-          entry.directory || entry.regular || entry.symbolicLink
-        else { throw AgentServiceError.refused("Mounts and special files cannot be cleaned") }
-        if entry.directory {
-          let child = try DirectoryDescriptor(parent: directory, name: name)
-          guard try child.stat().sameIdentity(entry) else {
-            throw AgentServiceError.refused("Directory replaced during deletion")
-          }
-          try walk(child, depth: depth + 1)
-        }
-        guard try directory.stat(name).sameIdentity(entry) else {
-          throw AgentServiceError.refused("Entry replaced during deletion")
-        }
-        guard name.withCString({ hmd_unlink(directory.fd, $0, entry.directory ? 1 : 0) }) == 0 else {
-          throw AgentServiceError.refused("Could not remove entry: \(name). A running build may be recreating files.")
-        }
-        removed = removed.addingClamped(entry.allocatedBytes)
-      }
-    }
-    try walk(root, depth: 0)
-    guard try parent.stat(name).sameIdentity(expected), try root.names().isEmpty else {
-      throw AgentServiceError.refused("Build output changed during deletion. A running build may be recreating files.")
-    }
-    guard name.withCString({ hmd_unlink(parent.fd, $0, 1) }) == 0 else {
-      throw AgentServiceError.refused("Could not remove artifact directory")
-    }
-    return removed.addingClamped(expected.allocatedBytes)
-  }
-
   /// Deletes build output for the app, with the parallel C remover (`openat(O_NOFOLLOW)` +
   /// `unlinkat`). It starts deleting at once: every entry is checked right before its unlink.
   /// It never follows a link or crosses a mount.

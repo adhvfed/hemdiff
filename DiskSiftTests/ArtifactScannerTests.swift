@@ -134,8 +134,6 @@ final class ArtifactScannerTests: XCTestCase {
         XCTAssertEqual(target.projectName, "com.example.Large")
         let cleanup = InteractiveCleanup(
             validator: ArtifactReclaimer(homeDirectory: home.url),
-            activity: IdleCacheActivity(),
-            quietInterval: 0,
             coordinationDirectory: home.url.appendingPathComponent("coordination")
         )
         let result = cleanup.deleteNow([target])
@@ -270,11 +268,6 @@ final class ArtifactScannerTests: XCTestCase {
     }
 }
 
-private struct IdleCacheActivity: ArtifactActivityChecking {
-    func assess(project: URL, artifact: URL) throws -> ActivityAssessment {
-        .init(state: .noDetectedActivity, detail: "Fixture")
-    }
-}
 
 private final class TemporaryDirectory {
     let url: URL

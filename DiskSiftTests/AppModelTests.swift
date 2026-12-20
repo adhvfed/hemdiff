@@ -264,7 +264,7 @@ final class ModelFixture {
         if let indexDirectory { scanner.indexDirectory = indexDirectory }
         return AppModel(scanner: scanner,
                  volumeMonitor: VolumeMonitor(fixed: volume),
-                 snapshotStore: store, cleanup: InteractiveCleanup(quietInterval: 0),
+                 snapshotStore: store, cleanup: InteractiveCleanup(coordinationDirectory: url.appendingPathComponent("coordination")),
                  fileOperations: fileOperations,
                  worktreeInspector: worktreeInspector,
                  openApps: { openApps },

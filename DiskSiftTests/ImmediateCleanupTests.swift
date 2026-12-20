@@ -223,7 +223,7 @@ final class FreeSpaceNowTests: XCTestCase {
         var questions = 0
         let model = AppModel(
             volumeMonitor: VolumeMonitor(fixed: disk(freeBytes: 100_000_000_000)),
-            snapshotStore: fixture.store, cleanup: InteractiveCleanup(quietInterval: 0),
+            snapshotStore: fixture.store, cleanup: InteractiveCleanup(coordinationDirectory: fixture.url.appendingPathComponent("coordination")),
             openApps: { questions += 1; return [] },
             homeDirectory: fixture.url, defaults: fixture.defaults, startsAutomatically: false)
 

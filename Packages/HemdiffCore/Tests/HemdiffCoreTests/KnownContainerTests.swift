@@ -3,12 +3,6 @@ import XCTest
 
 @testable import HemdiffCore
 
-private struct IdleActivity: ArtifactActivityChecking {
-  func assess(project: URL, artifact: URL) throws -> ActivityAssessment {
-    .init(state: .noDetectedActivity, detail: "Fixture")
-  }
-}
-
 final class KnownContainerTests: XCTestCase {
   private var home: URL!
 
@@ -169,10 +163,9 @@ final class KnownContainerTests: XCTestCase {
     try FileManager.default.createDirectory(at: index, withIntermediateDirectories: true)
     let source = try artifact(.packageCache, at: ".cargo/registry/src")
     let service = InteractiveCleanup(
-      validator: ArtifactReclaimer(homeDirectory: home), activity: IdleActivity(),
-      quietInterval: 0, coordinationDirectory: home.appendingPathComponent("coordination"))
-    let plan = try service.prepare([cache], allowingActiveOutput: true)
-    let result = service.execute(plan)
+      validator: ArtifactReclaimer(homeDirectory: home),
+      coordinationDirectory: home.appendingPathComponent("coordination"))
+    let result = service.deleteNow([cache])
     XCTAssertEqual(result.reclaimedIDs, [cache.id], "\(result.failures)")
     XCTAssertFalse(FileManager.default.fileExists(atPath: cache.path))
     XCTAssertTrue(FileManager.default.fileExists(atPath: index.path))

@@ -147,7 +147,7 @@ final class ArtifactReclaimerTests: XCTestCase {
             fileIdentity: try ArtifactFileIdentity.capture(at: nodeModules)
         )
 
-        let service = InteractiveCleanup(activity: IdleCleanupTestActivity(), quietInterval: 0, coordinationDirectory: fixture.appendingPathComponent("coordination"))
+        let service = InteractiveCleanup(coordinationDirectory: fixture.appendingPathComponent("coordination"))
         let result = service.deleteNow([rustArtifact, nodeArtifact])
 
         XCTAssertEqual(result.reclaimedIDs, [rustArtifact.id, nodeArtifact.id])
@@ -262,11 +262,5 @@ final class ArtifactReclaimerTests: XCTestCase {
         XCTAssertThrowsError(try ArtifactReclaimer().validate(artifact)) { error in
             XCTAssertEqual(error as? ReclaimValidationError, .missingProjectMarker)
         }
-    }
-}
-
-struct IdleCleanupTestActivity: ArtifactActivityChecking {
-    func assess(project: URL, artifact: URL) throws -> ActivityAssessment {
-        .init(state: .noDetectedActivity, detail: "Fixture")
     }
 }
