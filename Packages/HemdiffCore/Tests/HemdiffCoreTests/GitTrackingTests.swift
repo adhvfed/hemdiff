@@ -92,6 +92,39 @@ final class GitTrackingTests: XCTestCase {
     XCTAssertEqual(GitTracking.statuses(for: [metadata])[metadata.path], .tracked)
   }
 
+  #if os(macOS)
+    func testTrackingCheckFindsAFileTrackedUnderOtherLetterCase() throws {
+      let root = try fixture()
+      defer { try? FileManager.default.removeItem(at: root) }
+      _ = try file(root, "Build/ci/release.sh")
+      let output = root.appendingPathComponent("build")
+      try XCTSkipUnless(
+        FileManager.default.fileExists(atPath: output.path),
+        "The temporary volume is case-sensitive")
+      try Data("{}".utf8).write(to: root.appendingPathComponent("build.gradle"))
+      try git(root, ["init", "-q"])
+      try git(root, ["add", "Build/ci/release.sh"])
+      let artifact = Artifact(
+        kind: .gradleBuild, path: output.path, projectPath: root.path, allocatedBytes: 0,
+        createdAt: nil, modifiedAt: nil, fileIdentity: try ArtifactFileIdentity.capture(at: output))
+      XCTAssertThrowsError(try HostCommand.refuseTracked(artifact))
+    }
+  #endif
+
+  func testTrackingCheckReadsTheFolderNameLiterally() throws {
+    let root = try fixture()
+    defer { try? FileManager.default.removeItem(at: root) }
+    _ = try file(root, "target/release/app")
+    _ = try file(root, "tar*/kept")
+    try git(root, ["init", "-q"])
+    try git(root, ["add", "tar*/kept"])
+    let output = root.appendingPathComponent("target")
+    let artifact = Artifact(
+      kind: .rustTarget, path: output.path, projectPath: root.path, allocatedBytes: 0,
+      createdAt: nil, modifiedAt: nil, fileIdentity: try ArtifactFileIdentity.capture(at: output))
+    XCTAssertNoThrow(try HostCommand.refuseTracked(artifact))
+  }
+
   private func fixture() throws -> URL {
     let url = FileManager.default.temporaryDirectory.appendingPathComponent(
       "HemdiffGit-\(UUID().uuidString)")

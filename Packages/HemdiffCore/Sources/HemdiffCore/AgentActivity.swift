@@ -61,11 +61,18 @@ struct HostCommand {
 
   static func refuseTracked(_ artifact: Artifact, cancelled: () -> Bool = { false }) throws {
     guard isInRepository(artifact) else { return }
+    // macOS volumes are commonly case-insensitive, so `Build/x` in the index is inside the
+    // folder `build` on disk. The folder name is never read as a wildcard.
+    #if os(macOS)
+      let pathspec = ":(icase,literal)" + artifact.kind.folderName
+    #else
+      let pathspec = ":(literal)" + artifact.kind.folderName
+    #endif
     let result = try run(
       [
-        "/usr/bin/git", "--literal-pathspecs", "-c", "core.fsmonitor=false", "-c",
+        "/usr/bin/git", "-c", "core.fsmonitor=false", "-c",
         "core.hooksPath=/dev/null", "-c", "core.untrackedCache=false", "-C", artifact.projectPath,
-        "ls-files", "-z", "--", artifact.kind.folderName,
+        "ls-files", "-z", "--", pathspec,
       ], cancelled: cancelled)
     guard result.0 == 0 else {
       throw AgentServiceError.refused("Git tracking status could not be established")
