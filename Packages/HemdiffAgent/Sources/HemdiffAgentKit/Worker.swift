@@ -18,6 +18,7 @@ public actor ServiceWorker {
   private var active = false
   private var waiting: [UUID] = []
   private var current: CancellationFlag?
+  private var idleWaiters: [CheckedContinuation<Void, Never>] = []
   public init(directory: URL) { self.directory = directory }
 
   public func run<T: Sendable>(
@@ -45,6 +46,7 @@ public actor ServiceWorker {
       guard !session.cancelled else { throw CancellationError() }
     } catch {
       waiting.removeAll { $0 == ticket }
+      resumeIdleWaiters()
       throw error
     }
     waiting.removeFirst()
@@ -56,6 +58,7 @@ public actor ServiceWorker {
     defer {
       active = false
       current = nil
+      resumeIdleWaiters()
     }
     let task = Task.detached {
       let cancelled: @Sendable () -> Bool = {
@@ -72,9 +75,18 @@ public actor ServiceWorker {
       task.cancel()
     }
   }
+  /// Returns when the current operation and every queued one have ended. It waits the same
+  /// way when the calling task is cancelled, as it is when stdin closes during a delete.
   public func shutdown() async {
     session.cancel()
     current?.cancel()
-    while active || !waiting.isEmpty { try? await Task.sleep(for: .milliseconds(20)) }
+    guard active || !waiting.isEmpty else { return }
+    await withCheckedContinuation { idleWaiters.append($0) }
+  }
+  private func resumeIdleWaiters() {
+    guard !active, waiting.isEmpty else { return }
+    let waiters = idleWaiters
+    idleWaiters = []
+    for waiter in waiters { waiter.resume() }
   }
 }

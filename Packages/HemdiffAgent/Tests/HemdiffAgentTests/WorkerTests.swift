@@ -65,4 +65,38 @@ import XCTest
       XCTFail("Accepted work after disconnect")
     } catch is CancellationError {}
   }
+  func testShutdownFromACancelledTaskWaitsWithoutSpinning() async throws {
+    let directory = FileManager.default.temporaryDirectory.appendingPathComponent(
+      "hemdiff-worker-\(UUID())")
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let worker = ServiceWorker(directory: directory)
+    let started = CancellationFlag()
+    let finished = CancellationFlag()
+    // Work that does not check for a cancel, like a delete inside one folder.
+    let work = Task {
+      try await worker.run { _, _ in
+        started.cancel()
+        Thread.sleep(forTimeInterval: 1)
+        finished.cancel()
+        return true
+      }
+    }
+    while !started.cancelled { try await Task.sleep(for: .milliseconds(5)) }
+    let processorBefore = Double(clock()) / Double(CLOCKS_PER_SEC)
+    let stopped = CancellationFlag()
+    let shutdown = Task {
+      await worker.shutdown()
+      stopped.cancel()
+    }
+    shutdown.cancel()
+    let deadline = ContinuousClock.now.advanced(by: .seconds(10))
+    while !stopped.cancelled && ContinuousClock.now < deadline {
+      try await Task.sleep(for: .milliseconds(20))
+    }
+    let processor = Double(clock()) / Double(CLOCKS_PER_SEC) - processorBefore
+    XCTAssertTrue(stopped.cancelled, "Shutdown did not return")
+    XCTAssertTrue(finished.cancelled, "Shutdown returned before the work ended")
+    XCTAssertLessThan(processor, 0.4, "Shutdown used \(processor) s of processor time")
+    _ = try? await work.value
+  }
 }
