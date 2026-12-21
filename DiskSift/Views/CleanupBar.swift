@@ -33,7 +33,9 @@ struct CleanupBar: View {
                 } else {
                     Text("\(model.selectedCount) checked · \(ByteText.compact(model.selectedBytes))")
                         .font(.callout.weight(.semibold)).monospacedDigit()
-                    Text("A build that runs now will fail, and the next build takes longer.")
+                    Text(model.selectedLeftovers.count == model.selectedCount
+                        ? "The programs that made these files have exited."
+                        : "A build that runs now will fail, and the next build takes longer.")
                         .font(.caption).foregroundStyle(.secondary).lineLimit(1)
                 }
             }
@@ -61,11 +63,14 @@ struct CleanupConfirmation: View {
     private var title: String {
         let folders = review.artifacts.count
         let worktrees = review.worktrees.count
-        let folderText = "\(folders) \(folders == 1 ? "folder" : "folders")"
+        let leftovers = review.leftovers.items
+        var deleted: [String] = []
+        if folders > 0 { deleted.append("\(folders) \(folders == 1 ? "folder" : "folders")") }
+        if leftovers > 0 { deleted.append("\(leftovers.formatted()) \(leftovers == 1 ? "leftover" : "leftovers")") }
         let worktreeText = "\(worktrees) \(worktrees == 1 ? "worktree" : "worktrees")"
-        if worktrees == 0 { return "Delete \(folderText)?" }
-        if folders == 0 { return "Remove \(worktreeText)?" }
-        return "Delete \(folderText) and remove \(worktreeText)?"
+        if worktrees == 0 { return "Delete \(deleted.joined(separator: " and "))?" }
+        if deleted.isEmpty { return "Remove \(worktreeText)?" }
+        return "Delete \(deleted.joined(separator: " and ")) and remove \(worktreeText)?"
     }
 
     var body: some View {
@@ -79,6 +84,10 @@ struct CleanupConfirmation: View {
                 LazyVStack(alignment: .leading, spacing: 5) {
                     ForEach(review.artifacts) { artifact in path(artifact.path, artifact.allocatedBytes) }
                     ForEach(review.worktrees) { worktree in path(worktree.path, worktree.allocatedBytes) }
+                    ForEach(review.leftovers, id: \.kind) { leftover in
+                        path("\(leftover.title) in the temp folder (\(LeftoverText.items(leftover.items)))",
+                             leftover.allocatedBytes)
+                    }
                 }
             }
             .frame(height: min(112, CGFloat(review.count) * 21))
@@ -90,6 +99,9 @@ struct CleanupConfirmation: View {
                 if !review.worktrees.isEmpty {
                     Text("Worktrees are removed with git worktree remove. Branches and commits stay in the repository.")
                 }
+                if !review.leftovers.isEmpty {
+                    Text("Leftovers are temp files of programs that have exited. They do not go to the Trash.")
+                }
             }
             .font(.caption).foregroundStyle(.secondary).lineLimit(2)
 
@@ -100,7 +112,7 @@ struct CleanupConfirmation: View {
                 Button("Delete Permanently", role: .destructive) {
                     let review = review
                     let clickedAt = ClickTime.current
-                    Task { await model.delete(review.artifacts, worktrees: review.worktrees, clickedAt: clickedAt) }
+                    Task { await model.delete(review, clickedAt: clickedAt) }
                 }
                 .buttonStyle(HemdiffButtonStyle(emphasis: .destructive))
                 .disabled(model.isCleanupBlocked)
@@ -119,8 +131,8 @@ struct CleanupConfirmation: View {
     }
 }
 
-/// The button that deletes unused build output and caches at once, without a review.
-/// The line under it says what goes.
+/// The button that deletes unused build output, caches and leftovers at once, without a
+/// review. The line under it says what goes.
 struct FreeSpaceNowButton: View {
     let plan: ImmediateCleanup
     var showsCaption = true
@@ -147,7 +159,8 @@ struct FreeSpaceNowButton: View {
     }
 
     private var caption: String {
-        "Starts at once and does not ask. Deletes build output and caches \(AgeText.condition(plan.minimumAge))."
+        let folders = "Starts at once and does not ask. Deletes build output and caches \(AgeText.condition(plan.minimumAge))"
+        return plan.leftovers.isEmpty ? folders + "." : folders + ", and what exited programs left in the temp folder."
     }
 }
 
@@ -219,7 +232,7 @@ struct CleanupRunStatus: View {
     }
 
     private var headline: String {
-        if run.removedCount == 0 {
+        if run.removedCount == 0, run.removedBytes == 0 {
             return run.wasStopped ? "Stopped before anything was deleted" : "Nothing was deleted"
         }
         let deleted = "Deleted \(ByteText.compact(run.removedBytes))"
@@ -250,6 +263,11 @@ struct CleanupRunStatus: View {
             parts.append(run.leftChanged == 1
                 ? "1 file stayed, because a build wrote it during the delete"
                 : "\(run.leftChanged) files stayed, because a build wrote them during the delete")
+        }
+        if run.leftoversInUse > 0 {
+            parts.append(run.leftoversInUse == 1
+                ? "kept 1 leftover, because its program runs again"
+                : "kept \(run.leftoversInUse.formatted()) leftovers, because their program runs again")
         }
         if run.leftLocked > 0 {
             parts.append(run.leftLocked == 1

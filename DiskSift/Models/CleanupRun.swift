@@ -30,12 +30,24 @@ enum AppDestination: String, CaseIterable, Identifiable {
 struct CleanupReview: Equatable {
     var artifacts: [Artifact]
     var worktrees: [Worktree] = []
+    /// Leftovers in the temp folder, one entry for each kind.
+    var leftovers: [LeftoverGroup] = []
+    /// The files and folders that `leftovers` counts. The delete removes these and no others.
+    var leftoverItems: [Leftover] = []
 
-    var count: Int { artifacts.count + worktrees.count }
+    /// The lines of the list in the question: one for each folder, worktree and kind of leftover.
+    var count: Int { artifacts.count + worktrees.count + leftovers.count }
     var bytes: Int64 {
         artifacts.reduce(0) { $0 + $1.allocatedBytes } + worktrees.reduce(0) { $0 + $1.allocatedBytes }
+            + leftovers.bytes
     }
-    var isEmpty: Bool { artifacts.isEmpty && worktrees.isEmpty }
+    var isEmpty: Bool { artifacts.isEmpty && worktrees.isEmpty && leftovers.isEmpty }
+}
+
+extension [LeftoverGroup] {
+    /// The files and folders in the temp folder that these entries stand for.
+    var items: Int { reduce(0) { $0 + $1.items } }
+    var bytes: Int64 { reduce(0) { $0 + $1.allocatedBytes } }
 }
 
 /// One folder that a cleanup could not delete, with the reason to show next to it.
@@ -67,6 +79,9 @@ struct CleanupRun: Equatable {
     var leftChanged = 0
     /// Files that macOS refused to delete: locked, or owned by another user.
     var leftLocked = 0
+    /// Leftovers in the temp folder that stayed, because a program with the process ID in
+    /// their name runs again.
+    var leftoversInUse = 0
     var wasStopped = false
     var freeBytesBefore: Int64?
     var freeBytesAfter: Int64?
@@ -95,11 +110,13 @@ enum ClickTime {
     }
 }
 
-/// The three kinds of thing the Clean Up list offers to delete.
+/// The kinds of thing the Clean Up list offers to delete.
 enum CleanupCategory: String, CaseIterable, Identifiable {
     case buildOutput
     case caches
     case worktrees
+    /// What exited programs left in the temp folder.
+    case leftovers
 
     var id: String { rawValue }
 
@@ -108,6 +125,7 @@ enum CleanupCategory: String, CaseIterable, Identifiable {
         case .buildOutput: "Build output"
         case .caches: "Caches"
         case .worktrees: "Worktrees"
+        case .leftovers: "Leftovers"
         }
     }
 }

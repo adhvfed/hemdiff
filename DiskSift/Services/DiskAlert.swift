@@ -87,8 +87,11 @@ final class DiskAlert: NSObject, UNUserNotificationCenterDelegate {
         ])
         let content = UNMutableNotificationContent()
         content.title = "The disk is almost full"
+        let what = plan.leftovers.isEmpty
+            ? "build output and caches"
+            : plan.folders.isEmpty ? "leftover temp files" : "build output, caches and leftover temp files"
         content.body = "\(ByteText.compact(volume.availableBytes)) left. "
-            + "Hemdiff can free \(ByteText.compact(plan.expectedBytes)) of build output and caches now."
+            + "Hemdiff can free \(ByteText.compact(plan.expectedBytes)) of \(what) now."
         content.sound = .default
         content.categoryIdentifier = Self.category
         center.add(UNNotificationRequest(identifier: Self.category, content: content, trigger: nil))

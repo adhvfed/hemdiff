@@ -230,3 +230,58 @@ struct WorktreeRow: View, Equatable {
         return parts.joined(separator: " · ")
     }
 }
+
+/// One kind of leftover in the temp folder, as a row of the Clean Up list.
+struct LeftoverRow: View, Equatable {
+    let leftover: LeftoverGroup
+    let largestBytes: Int64
+    let isChecked: Bool
+    /// A delete runs. The row cannot be checked until it ends.
+    let isDeleting: Bool
+    /// The temp folder. Show in Finder opens it.
+    let folderPath: String
+    /// The moment the "written … ago" text counts from.
+    let now: Date
+    /// Receives what the user does with the row. The row does not watch it, so a change
+    /// elsewhere in the app does not draw the row again.
+    let model: AppModel
+
+    nonisolated static func == (old: LeftoverRow, new: LeftoverRow) -> Bool {
+        old.leftover == new.leftover && old.largestBytes == new.largestBytes
+            && old.isChecked == new.isChecked && old.isDeleting == new.isDeleting
+            && old.folderPath == new.folderPath && old.now == new.now
+    }
+
+    var body: some View {
+        CleanupRow(
+            title: leftover.title,
+            detail: detail,
+            bytes: leftover.allocatedBytes,
+            largestBytes: largestBytes,
+            color: DiskSiftTheme.color(for: .leftovers),
+            mark: isChecked ? .on : .off,
+            isSelectable: !isDeleting,
+            path: folderPath,
+            toggle: { model.toggleSelection(leftover) }
+        ) {
+            Image(systemName: "tray.full")
+                .font(.system(size: 14, weight: .medium))
+                .foregroundStyle(DiskSiftTheme.color(for: .leftovers))
+                .frame(width: 20, height: 20)
+        }
+        .help(leftover.kind.consequence)
+    }
+
+    private var detail: String {
+        let items = LeftoverText.items(leftover.items)
+        guard let newest = leftover.newestWrite else { return items }
+        return "\(items) · newest written \(newest.agoText(asOf: now))"
+    }
+}
+
+enum LeftoverText {
+    /// "1 item", "7,068 items".
+    static func items(_ count: Int) -> String {
+        count == 1 ? "1 item" : "\(count.formatted()) items"
+    }
+}

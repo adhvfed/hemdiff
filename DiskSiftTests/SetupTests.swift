@@ -8,11 +8,11 @@ final class SetupTests: XCTestCase {
         let defaults = try XCTUnwrap(UserDefaults(suiteName: suite))
         defer { defaults.removePersistentDomain(forName: suite) }
         defaults.set(["/example/projects"], forKey: "scanRootPaths")
-        let model = AppModel(defaults: defaults, startsAutomatically: false)
+        let model = AppModel(tempLeftovers: nil, defaults: defaults, startsAutomatically: false)
         model.showSetup()
         XCTAssertTrue(model.isShowingSetup)
         model.setupPage = 2
-        let restored = AppModel(defaults: defaults, startsAutomatically: false)
+        let restored = AppModel(tempLeftovers: nil, defaults: defaults, startsAutomatically: false)
         XCTAssertEqual(restored.setupPage, 2)
         // Avoid starting an unrelated filesystem scan when completing the fixture.
         model.isReviewingDeletion = true

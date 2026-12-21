@@ -224,6 +224,7 @@ final class FreeSpaceNowTests: XCTestCase {
         let model = AppModel(
             volumeMonitor: VolumeMonitor(fixed: disk(freeBytes: 100_000_000_000)),
             snapshotStore: fixture.store, cleanup: InteractiveCleanup(coordinationDirectory: fixture.url.appendingPathComponent("coordination")),
+            tempLeftovers: nil,
             openApps: { questions += 1; return [] },
             homeDirectory: fixture.url, defaults: fixture.defaults, startsAutomatically: false)
 
@@ -439,5 +440,337 @@ final class DiskAlertScheduleTests: XCTestCase {
     func testNoAlertWhenThereIsNothingToFree() {
         var schedule = DiskAlertSchedule()
         XCTAssertFalse(schedule.isDue(pressure: .critical, canFree: false, now: start))
+    }
+}
+
+/// What exited programs left in the temp folder: listed in the app, and deleted by it.
+@MainActor
+final class LeftoverCleanupTests: XCTestCase {
+    private let megabyte = 1 << 20
+
+    private func exists(_ path: String) -> Bool { FileManager.default.fileExists(atPath: path) }
+
+    /// A model that reads the fixture's temp folder. `running` says which programs run.
+    private func model(_ fixture: ModelFixture, running: RunningPrograms = RunningPrograms()) -> AppModel {
+        fixture.model(tempLeftovers: TempLeftovers(folder: fixture.tempFolder, isRunning: { running.contains($0) }))
+    }
+
+    /// A model that reads the fixture's temp folder, where no program runs and `question`
+    /// can hold a read or a delete.
+    private func model(_ fixture: ModelFixture, holding question: HeldQuestion) -> AppModel {
+        fixture.model(tempLeftovers: TempLeftovers(folder: fixture.tempFolder, isRunning: { _ in
+            question.ask()
+            return false
+        }))
+    }
+
+    private func unusedTarget(in fixture: ModelFixture) throws -> Artifact {
+        let target = fixture.url.appendingPathComponent("unused/target")
+        try FileManager.default.createDirectory(at: target, withIntermediateDirectories: true)
+        try Data("[workspace]".utf8).write(to: target.deletingLastPathComponent().appendingPathComponent("Cargo.toml"))
+        try Data(repeating: 7, count: megabyte).write(to: target.appendingPathComponent("output"))
+        let written = Date().addingTimeInterval(-30 * 24 * 60 * 60)
+        for path in [target.appendingPathComponent("output").path, target.path] {
+            try FileManager.default.setAttributes([.modificationDate: written], ofItemAtPath: path)
+        }
+        let artifact = Artifact(
+            kind: .rustTarget, path: target.path, projectPath: target.deletingLastPathComponent().path,
+            allocatedBytes: Int64(megabyte), createdAt: nil, modifiedAt: written,
+            fileIdentity: try ArtifactFileIdentity.capture(at: target))
+        var snapshot = DiskSnapshot.empty
+        snapshot.artifacts = [artifact]
+        try fixture.store.save(snapshot)
+        return artifact
+    }
+
+    func testTheLeftoversOfExitedProgramsAreListedWithTheirSize() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        try fixture.onnxLeftovers(ofProcess: 4001)
+        try fixture.onnxLeftovers(ofProcess: 4002)
+        try Data("notes".utf8).write(to: fixture.tempFolder.appendingPathComponent("notes.txt"))
+        let model = model(fixture, running: RunningPrograms([4002]))
+        XCTAssertEqual(model.freeableBytes(.leftovers), 0)
+
+        await model.refreshLeftovers()
+
+        XCTAssertEqual(model.leftovers.map(\.kind), [.onnxRuntimeModel])
+        XCTAssertEqual(model.leftovers.items, 2, "The file and the folder of the program that exited")
+        XCTAssertGreaterThanOrEqual(model.leftovers.bytes, 2 * 8192)
+        XCTAssertEqual(model.freeableBytes(.leftovers), model.leftovers.bytes)
+        XCTAssertEqual(model.freeableBytes, model.leftovers.bytes)
+        XCTAssertEqual(model.immediateCleanup.expectedBytes, model.leftovers.bytes)
+        XCTAssertFalse(model.immediateCleanup.isEmpty)
+    }
+
+    func testOpeningTheWindowReadsTheTempFolder() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        try fixture.onnxLeftovers(ofProcess: 4001)
+        let model = model(fixture)
+
+        model.scanIfOutdated()
+        let deadline = Date().addingTimeInterval(30)
+        while (model.leftovers.isEmpty || model.isScanning) && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+
+        XCTAssertEqual(model.leftovers.items, 2)
+    }
+
+    func testLeftoversAreOneCardWithARowForEachKind() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        try fixture.onnxLeftovers(ofProcess: 4001)
+        let model = model(fixture)
+        await model.refreshLeftovers()
+        let leftovers = model.leftovers
+
+        let all = CleanupList.groups(artifacts: [], worktrees: [], leftovers: leftovers, category: nil, search: "")
+        XCTAssertEqual(all.map(\.title), ["Leftovers in the temp folder"])
+        XCTAssertEqual(all.first?.leftovers, leftovers)
+        XCTAssertEqual(all.first?.bytes, leftovers.bytes)
+        XCTAssertEqual(all.first?.count, 1)
+
+        func cards(_ category: CleanupCategory?, _ search: String) -> Int {
+            CleanupList.groups(artifacts: [], worktrees: [], leftovers: leftovers, category: category, search: search).count
+        }
+        XCTAssertEqual(cards(.leftovers, ""), 1)
+        XCTAssertEqual(cards(.caches, ""), 0)
+        XCTAssertEqual(cards(nil, "onnx"), 1)
+        XCTAssertEqual(cards(nil, "temp folder"), 1)
+        XCTAssertEqual(cards(nil, "node_modules"), 0)
+
+        let lines = CleanupList.lines(for: all, collapsed: [], showingKept: [])
+        XCTAssertEqual(lines.map(\.id), ["header:leftovers", "leftover:onnxRuntimeModel"])
+        XCTAssertEqual(lines.last?.endsCard, true)
+    }
+
+    func testFreeNowDeletesLeftoversAndKeepsTheFilesOfAProgramThatRuns() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let gone = try fixture.onnxLeftovers(ofProcess: 4001)
+        let inUse = try fixture.onnxLeftovers(ofProcess: 4002)
+        let other = fixture.tempFolder.appendingPathComponent("notes.txt").path
+        try Data("notes".utf8).write(to: URL(fileURLWithPath: other))
+        let model = model(fixture, running: RunningPrograms([4002]))
+        await model.refreshLeftovers()
+
+        await model.freeSpaceNow()
+
+        XCTAssertEqual(gone.filter(exists), [])
+        XCTAssertEqual(inUse.filter(exists), inUse)
+        XCTAssertTrue(exists(other))
+        let run = try XCTUnwrap(model.run)
+        XCTAssertEqual(run.phase, .finished)
+        XCTAssertEqual(run.itemCount, 2)
+        XCTAssertEqual(run.removedCount, 2)
+        XCTAssertGreaterThanOrEqual(run.removedBytes, 2 * 8192)
+        XCTAssertEqual(run.failures, [])
+        XCTAssertFalse(run.wasStopped)
+        XCTAssertEqual(model.leftovers, [])
+        XCTAssertEqual(model.freeableBytes(.leftovers), 0)
+        XCTAssertFalse(model.isDeleting)
+    }
+
+    func testFreeNowDeletesFoldersAndLeftoversInOneRun() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let target = try unusedTarget(in: fixture)
+        let leftovers = try fixture.onnxLeftovers(ofProcess: 4001)
+        let model = model(fixture)
+        await model.refreshLeftovers()
+        XCTAssertEqual(model.immediateCleanup.expectedBytes, Int64(megabyte) + model.leftovers.bytes)
+
+        await model.freeSpaceNow()
+
+        XCTAssertFalse(exists(target.path))
+        XCTAssertEqual(leftovers.filter(exists), [])
+        let run = try XCTUnwrap(model.run)
+        XCTAssertEqual(run.itemCount, 3)
+        XCTAssertEqual(run.removedCount, 3)
+        XCTAssertGreaterThanOrEqual(run.removedBytes, Int64(megabyte) + 2 * 8192)
+        XCTAssertEqual(run.failures, [])
+    }
+
+    func testALeftoverWhoseProgramRunsAgainIsKept() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let leftovers = try fixture.onnxLeftovers(ofProcess: 4001)
+        let running = RunningPrograms()
+        let model = model(fixture, running: running)
+        await model.refreshLeftovers()
+        XCTAssertEqual(model.leftovers.items, 2)
+        // A new program received the process ID after the list was read.
+        running.set([4001])
+
+        await model.freeSpaceNow()
+
+        XCTAssertEqual(leftovers.filter(exists), leftovers)
+        let run = try XCTUnwrap(model.run)
+        XCTAssertEqual(run.removedCount, 0)
+        XCTAssertEqual(run.removedBytes, 0)
+        XCTAssertEqual(run.failures, [])
+        XCTAssertEqual(model.leftovers, [], "The files of a program that runs are no leftovers")
+    }
+
+    func testALeftoverThatAppearedAfterTheListWasReadStaysUntilItIsListed() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let first = try fixture.onnxLeftovers(ofProcess: 4001)
+        let model = model(fixture)
+        await model.refreshLeftovers()
+        let later = try fixture.onnxLeftovers(ofProcess: 4003)
+
+        await model.freeSpaceNow()
+
+        XCTAssertEqual(first.filter(exists), [])
+        XCTAssertEqual(later.filter(exists), later, "The button counted two leftovers, so two are deleted")
+        XCTAssertEqual(model.run?.itemCount, 2)
+        XCTAssertEqual(model.run?.removedCount, 2)
+        XCTAssertEqual(model.leftovers.items, 2, "After the delete the list shows the two that appeared")
+    }
+
+    func testAReadThatStartedBeforeADeleteDoesNotBringTheDeletedLeftoversBack() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let leftovers = try fixture.onnxLeftovers(ofProcess: 4001)
+        let question = HeldQuestion()
+        let model = model(fixture, holding: question)
+        await model.refreshLeftovers()
+        XCTAssertEqual(model.leftovers.items, 2)
+
+        // This read has listed the folder and waits. It holds the two leftovers.
+        question.holdNext()
+        let earlyRead = Task { await model.refreshLeftovers() }
+        try await question.waitUntilHeld()
+        await model.freeSpaceNow()
+        XCTAssertEqual(leftovers.filter(exists), [])
+        question.release()
+        await earlyRead.value
+
+        XCTAssertEqual(model.leftovers, [], "The list shows what is in the folder after the delete")
+        XCTAssertEqual(model.freeableBytes(.leftovers), 0)
+    }
+
+    func testAfterStopTheListShowsTheLeftoversThatRemain() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let leftovers = try fixture.onnxLeftovers(ofProcess: 4001)
+        let question = HeldQuestion()
+        let model = model(fixture, holding: question)
+        // The folder is read again after a cleanup, also when the list is not kept up to date.
+        model.scansAutomatically = false
+        await model.refreshLeftovers()
+
+        // The delete waits before its first leftover, and Stop is pressed there.
+        question.holdNext()
+        let cleanup = Task { await model.freeSpaceNow() }
+        try await question.waitUntilHeld()
+        model.stopCleanup()
+        question.release()
+        await cleanup.value
+
+        XCTAssertEqual(leftovers.filter(exists), leftovers)
+        let run = try XCTUnwrap(model.run)
+        XCTAssertEqual(run.phase, .finished)
+        XCTAssertTrue(run.wasStopped)
+        XCTAssertEqual(run.removedCount, 0)
+        let deadline = Date().addingTimeInterval(30)
+        while model.leftovers.isEmpty && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(10))
+        }
+        XCTAssertEqual(model.leftovers.items, 2)
+    }
+
+    func testTryAgainAsksAboutTheKindOfALeftoverThatCouldNotBeDeleted() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let file = URL(fileURLWithPath: try fixture.onnxLeftovers(ofProcess: 4001)[0])
+        let model = model(fixture)
+        await model.refreshLeftovers()
+        // Another file received the name of the model file after the list was read.
+        let other = fixture.url.appendingPathComponent("other")
+        try Data(repeating: 5, count: 8192).write(to: other)
+        try FileManager.default.removeItem(at: file)
+        try FileManager.default.moveItem(at: other, to: file)
+
+        await model.freeSpaceNow()
+
+        XCTAssertTrue(exists(file.path), "A file that the button did not count is not deleted")
+        let run = try XCTUnwrap(model.run)
+        XCTAssertEqual(run.removedCount, 1)
+        XCTAssertEqual(run.failures.map(\.name), [file.lastPathComponent])
+        XCTAssertEqual(model.leftovers.items, 1, "The other file is a leftover too, and is now listed")
+
+        model.retryFailures()
+        let review = try XCTUnwrap(model.review)
+        XCTAssertEqual(review.leftovers, model.leftovers)
+        XCTAssertEqual(review.leftoverItems.map(\.name), [file.lastPathComponent])
+        await model.delete(review)
+
+        XCTAssertFalse(exists(file.path))
+        XCTAssertEqual(model.run?.failures, [])
+    }
+
+    func testLeftoversThatHoldNoDataAreNotListed() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        try FileManager.default.createDirectory(at: fixture.tempFolder, withIntermediateDirectories: true)
+        let name = "onnxruntime-\(UUID().uuidString)-4001-1A2B3C4D.model.mlmodel"
+        try Data().write(to: fixture.tempFolder.appendingPathComponent(name))
+        let model = model(fixture)
+
+        await model.refreshLeftovers()
+
+        XCTAssertEqual(model.leftovers, [])
+        XCTAssertTrue(model.immediateCleanup.isEmpty, "Deleting an empty file frees nothing")
+    }
+
+    func testACheckedKindOfLeftoverIsDeletedAfterTheQuestion() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        let target = try unusedTarget(in: fixture)
+        let leftovers = try fixture.onnxLeftovers(ofProcess: 4001)
+        let model = model(fixture)
+        await model.refreshLeftovers()
+        let kind = try XCTUnwrap(model.leftovers.first)
+
+        model.toggleSelection(kind)
+        XCTAssertEqual(model.selectedCount, 1)
+        XCTAssertEqual(model.selectedBytes, kind.allocatedBytes)
+        model.requestCleanupOfSelection()
+        let review = try XCTUnwrap(model.review)
+        XCTAssertEqual(review.leftovers, [kind])
+        XCTAssertEqual(review.leftoverItems.count, 2)
+        XCTAssertEqual(review.artifacts, [])
+        XCTAssertEqual(review.bytes, kind.allocatedBytes)
+        XCTAssertEqual(leftovers.filter(exists), leftovers, "Nothing is deleted before the answer")
+
+        await model.delete(review)
+
+        XCTAssertEqual(leftovers.filter(exists), [])
+        XCTAssertTrue(exists(target.path), "The folder was not checked")
+        XCTAssertEqual(model.run?.removedCount, 2)
+        XCTAssertEqual(model.selectedLeftoverKinds, [])
+        XCTAssertEqual(model.selectedCount, 0)
+    }
+
+    func testFreeNowWithoutLeftoversSaysNothingAboutTheTempFolder() async throws {
+        let fixture = try ModelFixture()
+        defer { fixture.remove() }
+        try FileManager.default.createDirectory(at: fixture.tempFolder, withIntermediateDirectories: true)
+        let keep = fixture.tempFolder.appendingPathComponent("notes.txt").path
+        try Data("notes".utf8).write(to: URL(fileURLWithPath: keep))
+        let target = try unusedTarget(in: fixture)
+        let model = model(fixture)
+        await model.refreshLeftovers()
+        XCTAssertEqual(model.immediateCleanup.leftovers, [])
+
+        await model.freeSpaceNow()
+
+        XCTAssertFalse(exists(target.path))
+        XCTAssertTrue(exists(keep))
+        XCTAssertEqual(model.run?.itemCount, 1)
     }
 }

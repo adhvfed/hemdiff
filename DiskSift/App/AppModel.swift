@@ -43,6 +43,14 @@ final class AppModel: ObservableObject {
     }
     @Published private(set) var isInspectingWorktrees = false
 
+    // MARK: Leftovers
+
+    /// What exited programs left in the temp folder, one entry for each kind.
+    @Published private(set) var leftovers: [LeftoverGroup] = [] {
+        didSet { freeableByCategory = nil }
+    }
+    @Published var selectedLeftoverKinds = Set<LeftoverKind>()
+
     // MARK: Files and Trash
 
     @Published private(set) var trashSnapshot = TrashSnapshot()
@@ -76,6 +84,17 @@ final class AppModel: ObservableObject {
     private let snapshotStore: SnapshotStore
     private let cleanup: InteractiveCleanup
     private let worktreeInspector: WorktreeInspector
+    /// The temp folder of the user. Nil when Hemdiff does not look for leftovers.
+    private let tempLeftovers: TempLeftovers?
+    /// The files and folders that `leftovers` counts, from the same read of the temp folder.
+    private var leftoverItems: [Leftover] = []
+    private var isReadingLeftovers = false
+    /// When the temp folder was last read, in seconds since the Mac started. Minus infinity
+    /// when the list is known to be out of date.
+    private var leftoversReadAt = -TimeInterval.infinity
+    /// Counts the cleanups that deleted leftovers. A read of the temp folder that started
+    /// before such a cleanup still holds what the cleanup deleted.
+    private var leftoverDeletes = 0
     private let openApps: @MainActor () -> Set<String>
     /// The last answer of `openApps`, with the uptime at which it was read.
     private var recentOpenApps: (identifiers: Set<String>, readAt: TimeInterval)?
@@ -121,6 +140,14 @@ final class AppModel: ObservableObject {
     /// How long the views use one answer about the open apps. Asking macOS takes one
     /// message per open app, and the views ask on every redraw.
     static let openAppsLifetime: TimeInterval = 15
+    /// The age from which opening the window reads the temp folder again.
+    static let leftoverInterval: TimeInterval = 60
+    /// The age from which the temp folder is read again while the disk is getting full,
+    /// also with the window closed.
+    static let leftoverIntervalOnAFullDisk: TimeInterval = 5 * 60
+    /// The leftovers that are deleted in one go. The window shows the freed space after each
+    /// batch, and Stop takes effect between two.
+    static let leftoverBatch = 256
     private static let rootsDefaultsKey = "scanRootPaths"
     private static let automaticScanKey = "scansAutomatically"
     private static let minimumAgeKey = "freeNowMinimumAge"
@@ -133,6 +160,7 @@ final class AppModel: ObservableObject {
         cleanup: InteractiveCleanup? = nil,
         fileOperations: FileOperations = FileOperations(),
         worktreeInspector: WorktreeInspector = WorktreeInspector(),
+        tempLeftovers: TempLeftovers? = TempLeftovers.userTempFolder.map { TempLeftovers(folder: $0) },
         openApps: @escaping @MainActor () -> Set<String> = AppModel.openAppIdentifiers,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
         defaults: UserDefaults = .standard,
@@ -144,6 +172,7 @@ final class AppModel: ObservableObject {
         self.cleanup = cleanup ?? InteractiveCleanup(validator: reclaimer)
         self.fileOperations = fileOperations
         self.worktreeInspector = worktreeInspector
+        self.tempLeftovers = tempLeftovers
         self.openApps = openApps
         self.homeDirectory = homeDirectory.standardizedFileURL
         self.defaults = defaults
@@ -177,6 +206,7 @@ final class AppModel: ObservableObject {
                 try? await Task.sleep(for: .seconds(seconds))
                 guard !Task.isCancelled else { break }
                 self?.refreshVolume()
+                self?.refreshLeftoversOnAFullDisk()
             }
         }
 
@@ -212,6 +242,8 @@ final class AppModel: ObservableObject {
                 self.startScan()
             }
         }
+        // The saved result has no leftovers in it, and reading the temp folder is cheap.
+        Task(priority: .utility) { [weak self] in await self?.refreshLeftovers() }
     }
 
     deinit {
@@ -268,6 +300,7 @@ final class AppModel: ObservableObject {
     /// waits for it, so it runs at a low priority and leaves the processor to a build.
     func scanIfOutdated(now: Date = Date()) {
         guard scansAutomatically, !isShowingSetup else { return }
+        refreshLeftovers(ifOlderThan: Self.leftoverInterval)
         guard !coversCurrentRoots || !snapshot.isFresh(at: now, maxAge: Self.automaticScanInterval) else {
             // The saved list has no worktrees in it. They are checked again on their own.
             if now.timeIntervalSince(worktreesInspectedAt) > Self.automaticScanInterval {
@@ -360,7 +393,10 @@ final class AppModel: ObservableObject {
                     // and cleaning up from it is what makes the next save possible.
                     self.noticeMessage = "The scan finished, but its result could not be saved to disk."
                 }
-                Task(priority: priority) { await self.refreshWorktrees() }
+                Task(priority: priority) {
+                    await self.refreshLeftovers()
+                    await self.refreshWorktrees()
+                }
             } catch is CancellationError {
                 // Keep the previous result.
             } catch {
@@ -442,6 +478,7 @@ final class AppModel: ObservableObject {
             }
         }
         bytes[.worktrees] = max(0, removable.reduce(0) { $0 + $1.allocatedBytes } - insideWorktrees)
+        bytes[.leftovers] = leftovers.bytes
         freeableByCategory = bytes
         return bytes[category] ?? 0
     }
@@ -454,12 +491,18 @@ final class AppModel: ObservableObject {
         worktrees.filter { selectedWorktreeIDs.contains($0.id) && $0.isRemovable }
     }
 
+    var selectedLeftovers: [LeftoverGroup] {
+        leftovers.filter { selectedLeftoverKinds.contains($0.kind) }
+    }
+
     var selectedBytes: Int64 {
         selectedArtifacts.reduce(0) { $0 + $1.allocatedBytes }
             + selectedWorktrees.reduce(0) { $0 + $1.allocatedBytes }
+            + selectedLeftovers.bytes
     }
 
-    var selectedCount: Int { selectedArtifacts.count + selectedWorktrees.count }
+    /// The checked rows of the list.
+    var selectedCount: Int { selectedArtifacts.count + selectedWorktrees.count + selectedLeftovers.count }
 
     func toggleSelection(_ artifact: Artifact) {
         if selectedArtifactIDs.contains(artifact.id) {
@@ -478,8 +521,20 @@ final class AppModel: ObservableObject {
         }
     }
 
+    func toggleSelection(_ leftover: LeftoverGroup) {
+        selectedLeftoverKinds.formSymmetricDifference([leftover.kind])
+    }
+
     func select(_ artifacts: [Artifact]) {
         selectedArtifactIDs.formUnion(artifacts.map(\.id))
+    }
+
+    func select(_ leftovers: [LeftoverGroup]) {
+        selectedLeftoverKinds.formUnion(leftovers.map(\.kind))
+    }
+
+    func deselect(_ leftovers: [LeftoverGroup]) {
+        selectedLeftoverKinds.subtract(leftovers.map(\.kind))
     }
 
     func select(_ worktrees: [Worktree]) {
@@ -497,6 +552,7 @@ final class AppModel: ObservableObject {
     func deselectAll() {
         selectedArtifactIDs.removeAll()
         selectedWorktreeIDs.removeAll()
+        selectedLeftoverKinds.removeAll()
     }
 
     // MARK: - Cleanup review
@@ -505,21 +561,30 @@ final class AppModel: ObservableObject {
         guard !isCleanupBlocked, !isReviewingDeletion, !isShowingSetup else { return }
         requestCleanup(snapshot.artifacts.sorted { $0.allocatedBytes > $1.allocatedBytes },
                        worktrees: worktrees.filter(\.isRemovable),
+                       leftovers: leftovers,
                        navigateToCleanup: navigateToCleanup)
     }
 
-    func requestCleanup(_ artifacts: [Artifact], worktrees: [Worktree] = [], navigateToCleanup: Bool = true) {
+    func requestCleanup(
+        _ artifacts: [Artifact], worktrees: [Worktree] = [], leftovers: [LeftoverGroup] = [],
+        navigateToCleanup: Bool = true
+    ) {
         guard !isCleanupBlocked, !isReviewingDeletion, !isShowingSetup else {
             errorMessage = "Wait for the current cleanup to finish."
             return
         }
         let removable = worktrees.filter(\.isRemovable)
+        // The lines and the files behind them come from the same read of the temp folder, so
+        // the question counts exactly what the delete removes.
+        let kinds = Set(leftovers.map(\.kind))
         // Removing a worktree deletes the build output inside it.
         let review = CleanupReview(
             artifacts: artifacts.filter { artifact in
                 !removable.contains { PathSafety.contains(path: artifact.path, in: $0.path) }
             },
-            worktrees: removable
+            worktrees: removable,
+            leftovers: self.leftovers.filter { kinds.contains($0.kind) },
+            leftoverItems: leftoverItems.filter { kinds.contains($0.kind) }
         )
         guard !review.isEmpty else { return }
         if run?.phase == .finished { run = nil }
@@ -532,7 +597,8 @@ final class AppModel: ObservableObject {
     /// Opens the confirmation for everything that is checked.
     func requestCleanupOfSelection() {
         requestCleanup(selectedArtifacts.sorted { $0.allocatedBytes > $1.allocatedBytes },
-                       worktrees: selectedWorktrees.sorted { $0.allocatedBytes > $1.allocatedBytes })
+                       worktrees: selectedWorktrees.sorted { $0.allocatedBytes > $1.allocatedBytes },
+                       leftovers: selectedLeftovers)
     }
 
     func cancelCleanupReview() {
@@ -563,8 +629,8 @@ final class AppModel: ObservableObject {
     /// passes that moment, so the button and the list next to it agree.
     func immediateCleanup(at now: Date) -> ImmediateCleanup {
         ImmediateCleanup(
-            artifacts: snapshot.artifacts, minimumAge: minimumAge,
-            appsRunning: openAppsForDisplay(), now: now)
+            artifacts: snapshot.artifacts, leftovers: leftovers, leftoverItems: leftoverItems,
+            minimumAge: minimumAge, appsRunning: openAppsForDisplay(), now: now)
     }
 
     /// What Free Now would delete at each age the window offers.
@@ -592,21 +658,27 @@ final class AppModel: ObservableObject {
     func freeSpaceNow(clickedAt: TimeInterval? = nil) async {
         guard !isCleanupBlocked, !isShowingSetup else { return }
         // The cache of an app that opened a moment ago must stay, so the apps are read now.
-        let plan = ImmediateCleanup(artifacts: snapshot.artifacts, minimumAge: minimumAge, appsRunning: readOpenApps())
+        let plan = ImmediateCleanup(
+            artifacts: snapshot.artifacts, leftovers: leftovers, leftoverItems: leftoverItems,
+            minimumAge: minimumAge, appsRunning: readOpenApps())
         guard !plan.isEmpty else { return }
         let service = cleanup
         let proofs = untrackedProofs
         let minimumAge: TimeInterval? = plan.minimumAge > 0 ? plan.minimumAge : nil
         let queue = plan.queue { service.startsWithoutGit($0, untracked: proofs) }
         let stop = CancelFlag()
-        await runCleanup(
-            of: queue, shownAsWorking: queue, worktrees: [],
-            expectedCount: queue.count, expectedBytes: plan.expectedBytes, clickedAt: clickedAt, stop: stop
-        ) { progress in
-            service.deleteNow(
-                queue, untracked: proofs, minimumAge: minimumAge,
-                progress: progress, cancelled: { stop.isCancelled })
+        var deleteFolders: (@Sendable (CleanupProgress) -> ReclaimResult)?
+        if !queue.isEmpty {
+            deleteFolders = { progress in
+                service.deleteNow(
+                    queue, untracked: proofs, minimumAge: minimumAge,
+                    progress: progress, cancelled: { stop.isCancelled })
+            }
         }
+        await runCleanup(
+            of: queue, shownAsWorking: queue, worktrees: [], leftovers: plan.leftoverItems,
+            expectedCount: queue.count + plan.leftoverItems.count, expectedBytes: plan.expectedBytes,
+            clickedAt: clickedAt, stop: stop, deleteFolders: deleteFolders)
     }
 
     /// Asks Git ahead of time about the folders Free Space Now would delete, so the click
@@ -654,6 +726,12 @@ final class AppModel: ObservableObject {
     func delete(
         _ artifacts: [Artifact], worktrees confirmedWorktrees: [Worktree], clickedAt: TimeInterval? = nil
     ) async {
+        await delete(CleanupReview(artifacts: artifacts, worktrees: confirmedWorktrees), clickedAt: clickedAt)
+    }
+
+    /// Deletes what the question listed: its folders and its leftovers. Removes its worktrees.
+    func delete(_ confirmed: CleanupReview, clickedAt: TimeInterval? = nil) async {
+        let artifacts = confirmed.artifacts
         let service = cleanup
         let proofs = untrackedProofs
         let stop = CancelFlag()
@@ -664,18 +742,20 @@ final class AppModel: ObservableObject {
             }
         }
         await runCleanup(
-            of: artifacts, shownAsWorking: artifacts, worktrees: confirmedWorktrees,
-            expectedCount: artifacts.count + confirmedWorktrees.count,
-            expectedBytes: artifacts.reduce(0) { $0 + $1.allocatedBytes }
-                + confirmedWorktrees.reduce(0) { $0 + $1.allocatedBytes },
+            of: artifacts, shownAsWorking: artifacts, worktrees: confirmed.worktrees,
+            leftovers: confirmed.leftoverItems,
+            expectedCount: artifacts.count + confirmed.worktrees.count + confirmed.leftoverItems.count,
+            expectedBytes: confirmed.bytes,
             clickedAt: clickedAt,
             stop: stop,
             deleteFolders: deleteFolders)
     }
 
     /// One cleanup from start to result: `deleteFolders` deletes build folders off the main
-    /// thread, then the worktrees are removed. `run` is published while this works, so the
-    /// window shows the space freed so far.
+    /// thread, then the leftovers in the temp folder are deleted, then the worktrees are
+    /// removed. `run` is published while this works, so the window shows the space freed so far.
+    ///
+    /// `expectedCount` counts each folder, each worktree and each single leftover.
     ///
     /// The delete starts at once. A running scan is told to stop and is not waited for,
     /// because its result is thrown away anyway.
@@ -686,6 +766,7 @@ final class AppModel: ObservableObject {
         of artifacts: [Artifact],
         shownAsWorking working: [Artifact],
         worktrees confirmedWorktrees: [Worktree],
+        leftovers confirmedLeftovers: [Leftover],
         expectedCount: Int,
         expectedBytes: Int64,
         clickedAt: TimeInterval?,
@@ -696,7 +777,7 @@ final class AppModel: ObservableObject {
             errorMessage = "Wait for the current cleanup to finish."
             return
         }
-        guard deleteFolders != nil || !confirmedWorktrees.isEmpty else { return }
+        guard deleteFolders != nil || !confirmedWorktrees.isEmpty || !confirmedLeftovers.isEmpty else { return }
         let workingIDs = Set(working.map(\.id))
         reclaimingArtifactIDs.formUnion(workingIDs)
         cancelCleanupReview()
@@ -749,6 +830,12 @@ final class AppModel: ObservableObject {
             run = current
         }
 
+        if !current.wasStopped, !confirmedLeftovers.isEmpty, let tempLeftovers {
+            current.currentPath = tempLeftovers.folder.path
+            run = current
+            await deleteLeftovers(confirmedLeftovers, in: tempLeftovers, stop: stop, updating: &current)
+        }
+
         if !current.wasStopped {
             for worktree in confirmedWorktrees {
                 if isStopRequested {
@@ -787,8 +874,53 @@ final class AppModel: ObservableObject {
         current.freeBytesAfter = volume?.availableBytes
         current.phase = .finished
         run = current
+        refreshLeftovers(ifOlderThan: Self.leftoverInterval)
         if let owedScan { startScan(priority: owedScan) } else { scanIfOutdated() }
     }
+
+    /// Deletes `leftovers`, the files and folders that a question or the Free Now button
+    /// counted. One whose program runs again stays. One that appeared after the list was
+    /// read is not in `leftovers`, so it stays until the user has seen it in the list.
+    private func deleteLeftovers(
+        _ leftovers: [Leftover], in temp: TempLeftovers, stop: CancelFlag, updating current: inout CleanupRun
+    ) async {
+        leftoverDeletes += 1
+        var next = 0
+        while next < leftovers.count, !current.wasStopped {
+            let batch = Array(leftovers[next..<min(next + Self.leftoverBatch, leftovers.count)])
+            next += batch.count
+            let removal = await Task.detached(priority: .userInitiated) {
+                temp.remove(batch, cancelled: { stop.isCancelled })
+            }.value
+            current.removedCount += removal.removedItems
+            current.removedBytes += removal.removedBytes
+            current.leftoversInUse += removal.inUseItems
+            current.failures += removal.failures.sorted { $0.key < $1.key }.map { name, reason in
+                CleanupFailure(
+                    id: Self.leftoverFailurePrefix + name,
+                    path: temp.folder.appendingPathComponent(name).path, message: reason)
+            }
+            current.wasStopped = removal.cancelled || stop.isCancelled
+            refreshVolume()
+            run = current
+        }
+        // The folder is read again here, so the list is right when the result shows. After
+        // Stop nobody waits for that, because measuring the folders that remain can take
+        // long. The list is emptied, and `runCleanup` has the folder read in the background.
+        let found = current.wasStopped
+            ? nil
+            : await Self.leftoversFound(in: temp, priority: .userInitiated, cancelled: { stop.isCancelled })
+        if let found, !stop.isCancelled {
+            leftoversReadAt = ProcessInfo.processInfo.systemUptime
+            showLeftovers(found)
+        } else {
+            leftoversReadAt = -.infinity
+            showLeftovers(([], []))
+        }
+    }
+
+    /// The start of the `id` of a `CleanupFailure` that stands for a leftover.
+    private static let leftoverFailurePrefix = "leftover:"
 
     /// Runs the delete off the main thread and copies its progress into `run` twenty times a second.
     private func execute(
@@ -853,14 +985,20 @@ final class AppModel: ObservableObject {
         run = nil
     }
 
-    /// Opens the confirmation again for the folders the last cleanup could not delete.
+    /// Opens the confirmation again for what the last cleanup could not delete.
     func retryFailures() {
         guard let finished = run, finished.phase == .finished else { return }
         let ids = Set(finished.failures.map(\.id))
         let artifacts = snapshot.artifacts.filter { ids.contains($0.id) }
         let failedWorktrees = worktrees.filter { ids.contains($0.id) }
+        // A leftover is deleted with the others of its kind, so the question lists each kind
+        // that has a leftover the cleanup could not delete.
+        let names = Set(ids.filter { $0.hasPrefix(Self.leftoverFailurePrefix) }
+            .map { String($0.dropFirst(Self.leftoverFailurePrefix.count)) })
+        let kinds = Set(leftoverItems.filter { names.contains($0.name) }.map(\.kind))
         run = nil
-        requestCleanup(artifacts, worktrees: failedWorktrees)
+        requestCleanup(
+            artifacts, worktrees: failedWorktrees, leftovers: leftovers.filter { kinds.contains($0.kind) })
     }
 
     private func removeFromSnapshot(_ ids: Set<Artifact.ID>) {
@@ -922,6 +1060,71 @@ final class AppModel: ObservableObject {
         guard !isDeleting else { return }
         worktrees = found.sorted { $0.allocatedBytes > $1.allocatedBytes }
         selectedWorktreeIDs.formIntersection(Set(worktrees.filter(\.isRemovable).map(\.id)))
+    }
+
+    // MARK: - Leftovers in the temp folder
+
+    /// Reads the temp folder and measures what exited programs left in it. The work runs off
+    /// the main thread, at the priority of the task that calls this. Call it from a
+    /// `.utility` task when nobody asked for it.
+    func refreshLeftovers() async {
+        guard let tempLeftovers, !isReadingLeftovers, !isDeleting else { return }
+        isReadingLeftovers = true
+        defer { isReadingLeftovers = false }
+        while true {
+            let deletesBefore = leftoverDeletes
+            leftoversReadAt = ProcessInfo.processInfo.systemUptime
+            let found = await Self.leftoversFound(in: tempLeftovers, priority: Task.currentPriority)
+            guard !isDeleting else {
+                // A cleanup started during the read and can delete what was read. When it is
+                // done, `runCleanup` has the folder read again.
+                leftoversReadAt = -.infinity
+                return
+            }
+            // A cleanup deleted leftovers during the read, so the folder is read once more.
+            guard deletesBefore == leftoverDeletes else { continue }
+            showLeftovers(found)
+            return
+        }
+    }
+
+    /// Reads the temp folder again when the list of leftovers is older than `age` seconds.
+    private func refreshLeftovers(ifOlderThan age: TimeInterval) {
+        guard tempLeftovers != nil, ProcessInfo.processInfo.systemUptime - leftoversReadAt > age else { return }
+        Task(priority: .utility) { await refreshLeftovers() }
+    }
+
+    /// Called with every reading of the disk. A program that leaves files on every run can
+    /// fill the disk while the window is closed, and Free Now and the disk alert can only
+    /// delete the leftovers they know about.
+    private func refreshLeftoversOnAFullDisk() {
+        guard pressure != .fine else { return }
+        refreshLeftovers(ifOlderThan: Self.leftoverIntervalOnAFullDisk)
+    }
+
+    /// The temp folder that the leftovers are in.
+    var tempFolderPath: String? { tempLeftovers?.folder.path }
+
+    private func showLeftovers(_ found: (groups: [LeftoverGroup], items: [Leftover])) {
+        leftovers = found.groups
+        leftoverItems = found.items
+        selectedLeftoverKinds.formIntersection(Set(found.groups.map(\.kind)))
+    }
+
+    /// What exited programs left in the folder: one entry for each kind, with its size, and
+    /// the files and folders the entries count. A kind whose leftovers hold no data is left
+    /// out, because deleting them frees nothing. A folder that cannot be read has none.
+    ///
+    /// When `cancelled` returns true, the sizes are too small and the result must not be shown.
+    private nonisolated static func leftoversFound(
+        in temp: TempLeftovers, priority: TaskPriority, cancelled: @escaping @Sendable () -> Bool = { false }
+    ) async -> (groups: [LeftoverGroup], items: [Leftover]) {
+        await Task.detached(priority: priority) {
+            guard let scan = try? temp.find() else { return ([], []) }
+            let groups = temp.groups(of: scan.leftovers, cancelled: cancelled).filter { $0.allocatedBytes > 0 }
+            let listed = Set(groups.map(\.kind))
+            return (groups, scan.leftovers.filter { listed.contains($0.kind) })
+        }.value
     }
 
     // MARK: - Trash and files

@@ -42,16 +42,19 @@ struct AgeScale: View {
     }
 
     private func summary(_ plan: ImmediateCleanup) -> String {
-        if plan.isEmpty {
-            return plan.minimumAge > 0
+        // Leftovers go at any age, so the scale does not count them. The button does.
+        let leftovers = plan.leftovers.isEmpty
+            ? "" : " Free Now also deletes \(ByteText.compact(plan.leftovers.bytes)) of leftovers in the temp folder."
+        if plan.folders.isEmpty {
+            return (plan.minimumAge > 0
                 ? "Choose a younger age to delete more. A folder that a build writes to is in use."
-                : "There is no build output or cache to delete."
+                : "There is no build output or cache to delete.") + leftovers
         }
         let folders = plan.folders.count == 1 ? "1 folder" : "\(plan.folders.count) folders"
         let rule = plan.minimumAge > 0
             ? "Free Now leaves what was written to since."
             : "Free Now also deletes what a build is writing to right now."
-        return "\(ByteText.compact(plan.expectedBytes)) in \(folders). \(rule)"
+        return "\(ByteText.compact(plan.folderBytes)) in \(folders). \(rule)" + leftovers
     }
 
     private func column(_ amount: AgeAmount, isSelected: Bool, largest: Int64) -> some View {

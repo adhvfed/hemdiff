@@ -8,6 +8,7 @@ enum DiskSiftTheme {
     static let rust = Color(red: 0.91, green: 0.34, blue: 0.20)
     static let violet = Color(red: 0.50, green: 0.44, blue: 0.90)
     static let amber = Color(red: 0.92, green: 0.62, blue: 0.14)
+    static let blue = Color(red: 0.25, green: 0.56, blue: 0.90)
     static let danger = dynamic(light: NSColor(red: 0.78, green: 0.18, blue: 0.14, alpha: 1),
                                 dark: NSColor(red: 1.0, green: 0.42, blue: 0.36, alpha: 1))
     /// Space that is in use and that Hemdiff cannot free.
@@ -33,6 +34,7 @@ enum DiskSiftTheme {
         case .buildOutput: accent
         case .caches: violet
         case .worktrees: amber
+        case .leftovers: blue
         }
     }
 

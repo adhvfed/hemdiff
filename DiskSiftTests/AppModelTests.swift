@@ -257,6 +257,7 @@ final class ModelFixture {
                indexDirectory: URL? = nil,
                fileOperations: FileOperations = FileOperations(),
                worktreeInspector: WorktreeInspector = WorktreeInspector(),
+               tempLeftovers: TempLeftovers? = nil,
                volume: VolumeSnapshot? = nil,
                openApps: Set<String> = [],
                startsAutomatically: Bool = false) -> AppModel {
@@ -267,6 +268,7 @@ final class ModelFixture {
                  snapshotStore: store, cleanup: InteractiveCleanup(coordinationDirectory: url.appendingPathComponent("coordination")),
                  fileOperations: fileOperations,
                  worktreeInspector: worktreeInspector,
+                 tempLeftovers: tempLeftovers,
                  openApps: { openApps },
                  homeDirectory: url, defaults: defaults, startsAutomatically: startsAutomatically)
     }
@@ -274,6 +276,71 @@ final class ModelFixture {
     func remove() {
         defaults.removePersistentDomain(forName: suite)
         try? FileManager.default.removeItem(at: url)
+    }
+
+    /// A temp folder of the fixture's own. No test reads the temp folder of the user.
+    var tempFolder: URL { url.appendingPathComponent("T") }
+
+    /// A model file and a compiled model folder in `tempFolder`, with the names that ONNX
+    /// Runtime gives them for the program with this process ID. Returns the two paths.
+    @discardableResult
+    func onnxLeftovers(ofProcess processID: Int32, bytes: Int = 8192) throws -> [String] {
+        let stem = "onnxruntime-\(UUID().uuidString)-\(processID)-1A2B3C4D.model"
+        let file = tempFolder.appendingPathComponent(stem + ".mlmodel")
+        let folder = tempFolder.appendingPathComponent(stem + ".mlmodelc")
+        try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
+        try Data(repeating: 3, count: bytes).write(to: file)
+        try Data(repeating: 4, count: bytes).write(to: folder.appendingPathComponent("model.bin"))
+        return [file.path, folder.path]
+    }
+}
+
+/// The process IDs that a test says are running.
+final class RunningPrograms: @unchecked Sendable {
+    private let lock = NSLock()
+    private var ids = Set<Int32>()
+
+    init(_ ids: Set<Int32> = []) { self.ids = ids }
+
+    func set(_ ids: Set<Int32>) { lock.withLock { self.ids = ids } }
+    func contains(_ id: Int32) -> Bool { lock.withLock { ids.contains(id) } }
+}
+
+/// Makes the next question "does this program run?" wait until the test lets it go on.
+///
+/// A read of the temp folder asks the question after it has listed the folder. A delete asks
+/// it before it deletes its first leftover. So a test can hold either one at a known place.
+final class HeldQuestion: @unchecked Sendable {
+    private let lock = NSLock()
+    private var holdsNext = false
+    private var held = false
+    private let released = DispatchSemaphore(value: 0)
+
+    func holdNext() { lock.withLock { holdsNext = true } }
+
+    /// Called on the thread that asks.
+    func ask() {
+        let holds = lock.withLock { () -> Bool in
+            defer { holdsNext = false }
+            held = holdsNext
+            return holdsNext
+        }
+        if holds { released.wait() }
+    }
+
+    var isHeld: Bool { lock.withLock { held } }
+
+    func waitUntilHeld() async throws {
+        let deadline = Date().addingTimeInterval(30)
+        while !isHeld && Date() < deadline {
+            try await Task.sleep(for: .milliseconds(2))
+        }
+        XCTAssertTrue(isHeld, "Nothing asked whether a program runs")
+    }
+
+    func release() {
+        lock.withLock { held = false }
+        released.signal()
     }
 }
 

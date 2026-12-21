@@ -32,10 +32,14 @@ struct CleanupView: View {
         // Folders the age scale keeps out of the list, because something wrote to them too recently.
         let hidden = model.snapshot.artifacts.filter { !ImmediateCleanup.isOldEnough($0, for: age, now: now) }
         let groups = CleanupList.groups(
-            artifacts: shown, worktrees: model.worktrees, category: category, search: search)
+            artifacts: shown, worktrees: model.worktrees, leftovers: model.leftovers,
+            category: category, search: search)
         let lines = CleanupList.lines(for: groups, collapsed: collapsed, showingKept: showsKept)
         let largest = groups.lazy
-            .flatMap { $0.artifacts.map(\.allocatedBytes) + $0.worktrees.map(\.allocatedBytes) }
+            .flatMap {
+                $0.artifacts.map(\.allocatedBytes) + $0.worktrees.map(\.allocatedBytes)
+                    + $0.leftovers.map(\.allocatedBytes)
+            }
             .max() ?? 1
 
         return VStack(spacing: 0) {
@@ -115,6 +119,16 @@ struct CleanupView: View {
                 now: now,
                 model: model
             ).equatable()
+        case .leftover(let leftover):
+            LeftoverRow(
+                leftover: leftover,
+                largestBytes: largestBytes,
+                isChecked: model.selectedLeftoverKinds.contains(leftover.kind),
+                isDeleting: model.isDeleting,
+                folderPath: model.tempFolderPath ?? "",
+                now: now,
+                model: model
+            ).equatable()
         case .keptToggle(let groupID, let count, let isShowing):
             Button { showsKept.formSymmetricDifference([groupID]) } label: {
                 Text(isShowing ? "Hide the worktrees that stay"
@@ -130,6 +144,7 @@ struct CleanupView: View {
     private func mark(of group: CleanupGroup) -> CheckMark.State {
         let checked = group.artifacts.lazy.filter { model.selectedArtifactIDs.contains($0.id) }.count
             + group.worktrees.lazy.filter { model.selectedWorktreeIDs.contains($0.id) }.count
+            + group.leftovers.lazy.filter { model.selectedLeftoverKinds.contains($0.kind) }.count
         if checked == 0 { return .off }
         return checked == group.count ? .on : .some
     }
@@ -153,7 +168,7 @@ struct CleanupView: View {
     }
 
     private var hasAnything: Bool {
-        !model.snapshot.artifacts.isEmpty || !model.worktrees.isEmpty
+        !model.snapshot.artifacts.isEmpty || !model.worktrees.isEmpty || !model.leftovers.isEmpty
     }
 
     @ViewBuilder
@@ -204,14 +219,17 @@ struct CleanupView: View {
     private func select(_ groups: [CleanupGroup], bySize include: (Int64) -> Bool) {
         model.select(groups.flatMap(\.artifacts).filter { include($0.allocatedBytes) })
         model.select(groups.flatMap(\.worktrees).filter { include($0.allocatedBytes) })
+        model.select(groups.flatMap(\.leftovers).filter { include($0.allocatedBytes) })
     }
 
     /// Checks what has not been written to for the given number of days.
-    /// A folder without a known date is left alone.
+    /// A folder without a known date is left alone. So is a kind of leftover with one
+    /// newer file in it.
     private func select(_ groups: [CleanupGroup], olderThan days: Double) {
         let limit = Date().addingTimeInterval(-days * 24 * 60 * 60)
         model.select(groups.flatMap(\.artifacts).filter { $0.lastUsedAt.map { $0 < limit } ?? false })
         model.select(groups.flatMap(\.worktrees).filter { $0.lastUsedAt.map { $0 < limit } ?? false })
+        model.select(groups.flatMap(\.leftovers).filter { $0.newestWrite.map { $0 < limit } ?? false })
     }
 }
 
@@ -400,7 +418,9 @@ struct CleanupCardHeader: View, Equatable {
                     .lineLimit(1).truncationMode(.middle)
             }
             Spacer(minLength: 8)
-            if group.count > 1 {
+            if !group.leftovers.isEmpty {
+                Text(LeftoverText.items(group.leftovers.items)).font(.caption).foregroundStyle(.secondary)
+            } else if group.count > 1 {
                 Text("\(group.count) folders").font(.caption).foregroundStyle(.secondary)
             }
             Text(ByteText.compact(group.bytes))
@@ -421,9 +441,11 @@ struct CleanupCardHeader: View, Equatable {
         if mark == .on {
             model.deselect(group.artifacts)
             model.deselect(group.worktrees)
+            model.deselect(group.leftovers)
         } else {
             model.select(group.artifacts)
             model.select(group.worktrees)
+            model.select(group.leftovers)
         }
     }
 }

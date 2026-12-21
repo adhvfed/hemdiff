@@ -5,9 +5,16 @@ import Foundation
 /// Build output and caches that nothing wrote to for the minimum age are deleted, largest
 /// first. A build that runs in a folder writes to it, so a minimum age of half an hour
 /// leaves alone what a build or a coding agent uses right now. Worktrees are never part of it.
+///
+/// Leftovers in the temp folder are deleted too, at any age. The program that made them
+/// has exited, so nothing writes to them or reads them.
 struct ImmediateCleanup: Equatable {
     /// The folders that are deleted, largest first.
     let folders: [Artifact]
+    /// The leftovers in the temp folder that are deleted, one entry for each kind.
+    let leftovers: [LeftoverGroup]
+    /// The files and folders that `leftovers` counts.
+    let leftoverItems: [Leftover]
     /// The seconds since the last write from which a folder is deleted. 0 deletes any folder.
     let minimumAge: TimeInterval
 
@@ -22,10 +29,13 @@ struct ImmediateCleanup: Equatable {
     /// `appsRunning` holds the bundle identifiers of the open apps. The cache of an open app
     /// is left alone, because the app can misbehave when its cache disappears under it.
     init(
-        artifacts: [Artifact], minimumAge: TimeInterval = ImmediateCleanup.defaultAge,
+        artifacts: [Artifact], leftovers: [LeftoverGroup] = [], leftoverItems: [Leftover] = [],
+        minimumAge: TimeInterval = ImmediateCleanup.defaultAge,
         appsRunning: Set<String> = [], now: Date = Date()
     ) {
         self.minimumAge = minimumAge
+        self.leftovers = leftovers
+        self.leftoverItems = leftoverItems
         folders = artifacts
             .filter { !Self.belongsToOpenApp($0, appsRunning) && Self.isOldEnough($0, for: minimumAge, now: now) }
             .sorted { $0.allocatedBytes > $1.allocatedBytes }
@@ -51,9 +61,11 @@ struct ImmediateCleanup: Equatable {
         return queue
     }
 
-    var expectedBytes: Int64 { folders.reduce(0) { $0 + $1.allocatedBytes } }
+    var folderBytes: Int64 { folders.reduce(0) { $0 + $1.allocatedBytes } }
 
-    var isEmpty: Bool { folders.isEmpty }
+    var expectedBytes: Int64 { folderBytes + leftovers.bytes }
+
+    var isEmpty: Bool { folders.isEmpty && leftovers.isEmpty }
 
     /// What each age in `ages` would delete. The window draws its age scale from this.
     static func amounts(artifacts: [Artifact], appsRunning: Set<String> = [], now: Date = Date()) -> [AgeAmount] {

@@ -22,6 +22,8 @@ The button is at the top of the window and in the menu bar panel, and
 - Right before a folder is deleted, Hemdiff reads the dates at the top of it.
   When a build wrote there after the scan, the folder stays and the result bar
   says how many folders were kept for that reason.
+- Temp files that an exited program left behind are deleted too, at any age.
+  See [Leftovers in the temp folder](#leftovers-in-the-temp-folder).
 - Git worktrees are never part of it, and neither is the cache of an app that
   is open.
 
@@ -90,19 +92,28 @@ does not open within two seconds, the scan skips it and goes on.
 
 A program that is killed can leave files in the temp folder. macOS removes temp
 files that nothing read for three days, so a program that leaves some on every
-run can fill the disk first. On a Mac, the `hemdiff` command line tool finds and
-deletes them:
+run can fill the disk first.
+
+A file or folder counts as a leftover only when its name holds the process ID of
+its program and no process with that ID runs. Hemdiff knows the models that
+ONNX Runtime compiles for Core ML (`onnxruntime-….model.mlmodelc`).
+
+In the app, **Clean Up** shows the leftovers in a card of their own, with one
+row for each kind. **Free … Now** deletes them at any age, because nothing uses
+the files of a program that has exited. The app reads the temp folder when it
+starts, with each scan, and when you open the window.
+
+A delete removes the files that the list counted. Right before each file goes,
+Hemdiff checks again that no process with its ID runs. A leftover does not go
+to the Trash.
+
+On a Mac, the `hemdiff` command line tool finds and deletes leftovers too:
 
 ```sh
 hemdiff leftovers
 hemdiff leftovers reclaim --dry-run
 hemdiff leftovers reclaim
 ```
-
-A file or folder counts as a leftover only when its name holds the process ID of
-its program and no process with that ID runs. Hemdiff knows the models that
-ONNX Runtime compiles for Core ML (`onnxruntime-….model.mlmodelc`). The app does
-not list leftovers.
 
 ### Git worktrees
 
@@ -171,7 +182,7 @@ Access before the app can read Trash.
 ## Menu bar
 
 The menu bar panel shows the free space, the **Free … Now** button, and the five
-largest projects. When nothing is old enough for **Free … Now**, the button is
+largest projects. When **Free … Now** has nothing to delete, the button is
 **Free …** and shows everything Hemdiff found for a review. Each one is confirmed and deleted
 inside the panel, without opening another window. In **Settings → General** you
 can show the free space next to the icon, always or only when the disk is

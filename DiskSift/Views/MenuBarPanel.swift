@@ -13,6 +13,7 @@ struct MenuBarPanel: View {
         Array(CleanupList.groups(
             artifacts: model.snapshot.artifacts,
             worktrees: model.worktrees.filter(\.isRemovable),
+            leftovers: model.leftovers,
             category: nil,
             search: ""
         ).prefix(5))
@@ -121,7 +122,9 @@ struct MenuBarPanel: View {
             Text(ByteText.compact(group.bytes))
                 .font(.system(size: 12.5, weight: .medium)).monospacedDigit().fixedSize()
             Button {
-                model.requestCleanup(group.artifacts, worktrees: group.worktrees, navigateToCleanup: false)
+                model.requestCleanup(
+                    group.artifacts, worktrees: group.worktrees, leftovers: group.leftovers,
+                    navigateToCleanup: false)
             } label: {
                 Image(systemName: "trash").frame(width: 26, height: 26).contentShape(Rectangle())
             }

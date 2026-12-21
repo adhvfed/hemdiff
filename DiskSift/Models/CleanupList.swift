@@ -1,6 +1,7 @@
 import Foundation
 
-/// One card in the Clean Up list: a project, a set of caches, or the worktrees of a repository.
+/// One card in the Clean Up list: a project, a set of caches, the worktrees of a repository,
+/// or the leftovers in the temp folder.
 struct CleanupGroup: Identifiable, Equatable {
     let id: String
     let title: String
@@ -11,12 +12,16 @@ struct CleanupGroup: Identifiable, Equatable {
     var worktrees: [Worktree] = []
     /// Worktrees that stay, each with the reason. They are shown but cannot be checked.
     var keptWorktrees: [Worktree] = []
+    /// Leftovers in the temp folder, one entry for each kind.
+    var leftovers: [LeftoverGroup] = []
 
     var bytes: Int64 {
         artifacts.reduce(0) { $0 + $1.allocatedBytes } + worktrees.reduce(0) { $0 + $1.allocatedBytes }
+            + leftovers.bytes
     }
 
-    var count: Int { artifacts.count + worktrees.count }
+    /// The rows that can be checked.
+    var count: Int { artifacts.count + worktrees.count + leftovers.count }
 }
 
 /// One line of the Clean Up list: the head of a card, or one row inside it.
@@ -29,6 +34,7 @@ struct CleanupLine: Identifiable, Equatable {
         case header(CleanupGroup)
         case artifact(Artifact)
         case worktree(Worktree)
+        case leftover(LeftoverGroup)
         /// The button that shows or hides the worktrees that stay.
         case keptToggle(groupID: String, count: Int, isShowing: Bool)
     }
@@ -65,6 +71,10 @@ enum CleanupList {
                 for worktree in group.worktrees {
                     lines.append(CleanupLine(id: "worktree:" + worktree.id, content: .worktree(worktree), hasDivider: true))
                 }
+                for leftover in group.leftovers {
+                    lines.append(CleanupLine(
+                        id: "leftover:" + leftover.kind.rawValue, content: .leftover(leftover), hasDivider: true))
+                }
                 if !group.keptWorktrees.isEmpty {
                     let firstKept = lines.count
                     let isShowing = showingKept.contains(group.id) || group.count == 0
@@ -88,10 +98,12 @@ enum CleanupList {
     }
 
     /// The cards for the Clean Up list, largest first.
-    /// `category` nil shows everything. `search` matches any part of a path.
+    /// `category` nil shows everything. `search` matches any part of a path, and the title
+    /// of a kind of leftover.
     static func groups(
         artifacts: [Artifact],
         worktrees: [Worktree],
+        leftovers: [LeftoverGroup] = [],
         category: CleanupCategory?,
         search: String,
         home: URL = FileManager.default.homeDirectoryForCurrentUser
@@ -138,6 +150,16 @@ enum CleanupList {
             }
         }
 
+        if category == nil || category == .leftovers {
+            let title = "Leftovers in the temp folder"
+            let matching = leftovers.filter { matches(title + " " + $0.title, search) }
+            if !matching.isEmpty {
+                groups["leftovers"] = CleanupGroup(
+                    id: "leftovers", title: title, detail: "Temp files of programs that have exited",
+                    leftovers: matching)
+            }
+        }
+
         return groups.values
             .filter { $0.count > 0 || category == .worktrees }
             .map(finished)
@@ -156,7 +178,8 @@ enum CleanupList {
             detail: group.detail,
             artifacts: group.artifacts.sorted { $0.allocatedBytes > $1.allocatedBytes },
             worktrees: group.worktrees.sorted { $0.allocatedBytes > $1.allocatedBytes },
-            keptWorktrees: group.keptWorktrees.sorted { $0.allocatedBytes > $1.allocatedBytes }
+            keptWorktrees: group.keptWorktrees.sorted { $0.allocatedBytes > $1.allocatedBytes },
+            leftovers: group.leftovers.sorted { $0.allocatedBytes > $1.allocatedBytes }
         )
         guard group.id.hasPrefix("project:") else { return sorted }
         let root = projectRoot(group.artifacts)
