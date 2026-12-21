@@ -355,9 +355,13 @@ private final class WorktreeFixture: @unchecked Sendable {
         environment["GIT_AUTHOR_EMAIL"] = "fixture@example.invalid"
         environment["GIT_COMMITTER_NAME"] = "Fixture"
         environment["GIT_COMMITTER_EMAIL"] = "fixture@example.invalid"
+        // After a commit, Git starts `git maintenance` in the background, with the worktree as its
+        // working directory. `maintenance.auto=false` prevents that, so the inspector finds no
+        // running program in the worktree.
+        let options = ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false", "-c", "maintenance.auto=false"]
         let output = try await GitCommand.launch(
             executable: GitCommand.executable,
-            arguments: ["-c", "core.hooksPath=/dev/null", "-c", "commit.gpgsign=false"] + arguments,
+            arguments: options + arguments,
             environment: environment,
             timeout: .seconds(30))
         guard output.status == 0 else {
